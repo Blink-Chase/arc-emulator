@@ -1,57 +1,47 @@
 #include "audio.h"
+#include "audio_ring.h"
+#include "audio_metrics.h"
+
+std::atomic<bool> g_audioMetricsEnabled{false};
+std::atomic<bool> g_firstAudioPending{false};
+std::atomic<int64_t> g_audioDroppedFrames{0};
+std::atomic<int64_t> g_audioMaxCallbackGapUs{0};
+std::atomic<int64_t> g_audioMaxRunUs{0};
+std::atomic<int64_t> g_audioLastCallbackUs{0};
+
+void ResetAudioMetrics() {
+  g_firstAudioPending.store(false);
+  g_audioDroppedFrames.store(0);
+  g_audioOverflows.store(0);
+  g_audioMaxCallbackGapUs.store(0);
+  g_audioMaxRunUs.store(0);
+  g_audioLastCallbackUs.store(0);
+}
 
 void AudioSampleCallback(int16_t left, int16_t right) {
-  int16_t stereo[2] = {left, right};
+  const int16_t stereo[2] = {left, right};
   AudioSampleBatchCallback(stereo, 1);
 }
 
 size_t AudioSampleBatchCallback(const int16_t *data, size_t frames) {
-  // Buffer stats every 60 batches is ~10x/second and drowns out everything else
-  // in logcat. Once every 5 seconds is enough to spot a drift or an overflow.
-  static auto lastUsageLog = std::chrono::steady_clock::now();
-  const auto nowLog = std::chrono::steady_clock::now();
-  if (std::chrono::duration_cast<std::chrono::seconds>(nowLog - lastUsageLog)
-          .count() >= 5) {
-    lastUsageLog = nowLog;
-    int wp = g_audioWritePos.load();
-    int rp = g_audioReadPos.load();
-    int usage = (wp >= rp) ? (wp - rp) : (AUDIO_BUFFER_SIZE - rp + wp);
-    LOGI("AUDIO: Buffer Usage: %d / %d samples (%.1f%%)", usage,
-         AUDIO_BUFFER_SIZE, (float)usage * 100.0f / AUDIO_BUFFER_SIZE);
+  if (g_fastForward.load() || !data || frames == 0 || frames > 1048576) return 0;
+  // No filesystem, JNI, logging, allocation or blocking mutex in this callback.
+  // Per-sample callbacks deliberately skip clock sampling.
+  if (g_audioMetricsEnabled.load(std::memory_order_relaxed) && frames > 1) {
+    const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t previous = g_audioLastCallbackUs.exchange(now, std::memory_order_relaxed);
+    if (previous) ArcRecordMaximum(g_audioMaxCallbackGapUs, now - previous);
   }
-
-  if (g_fastForward.load() || !data || frames == 0)
-    return 0;
-
-  int samples = frames * 2;
-  int writePos = g_audioWritePos.load();
-  int readPos = g_audioReadPos.load();
-
-  for (int i = 0; i < samples; i++) {
-    int nextWrite = (writePos + 1) % AUDIO_BUFFER_SIZE;
-    if (nextWrite == readPos) {
-      g_audioOverflows++;
-      // The consumer owns readPos; stop this batch rather than corrupting the
-      // single-producer/single-consumer ring during a sustained burst.
-      break;
-    }
-    g_audioRingBuffer[writePos] = data[i];
-    writePos = nextWrite;
+  const size_t accepted = ArcWriteStereoFrames(g_audioRingBuffer, AUDIO_BUFFER_SIZE,
+      g_audioWritePos, g_audioReadPos, data, frames);
+  if (accepted < frames) {
+    g_audioOverflows.fetch_add(1, std::memory_order_relaxed);
+    g_audioDroppedFrames.fetch_add(frames - accepted, std::memory_order_relaxed);
   }
-
-  g_audioWritePos.store(writePos);
-
-  int64_t startTime = g_audioStartTime.load();
-  if (startTime == 0) {
-    g_audioStartTime.store(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
-  }
-  g_audioSamplesTotal += samples;
-  return frames;
+  if (accepted && g_audioSamplesTotal.fetch_add(accepted * 2) == 0)
+    g_firstAudioPending.store(true);
+  return accepted;
 }
 
-void TriggerAudioPull() {
-  // Pull audio trigger for frontend if needed
-}
+void TriggerAudioPull() {}

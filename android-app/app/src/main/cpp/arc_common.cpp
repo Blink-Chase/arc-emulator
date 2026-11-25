@@ -99,6 +99,8 @@ retro_get_system_info_t core_get_system_info = nullptr;
 retro_set_controller_port_device_t core_set_controller_port_device = nullptr;
 
 struct retro_system_av_info g_avInfo;
+std::atomic<double> g_reportedSampleRate{0};
+std::atomic<double> g_reportedFrameRate{0};
 std::string g_systemDir;
 std::string g_saveDir;
 
@@ -130,6 +132,8 @@ std::atomic<bool> g_variablesUpdated{false};
 std::unordered_map<std::string, std::string> g_coreVariables;
 
 void LogCallback(enum retro_log_level level, const char *fmt, ...) {
+  static std::mutex logMutex;
+  std::lock_guard<std::mutex> guard(logMutex);
   va_list va;
   va_start(va, fmt);
   char buf[4012];
@@ -157,9 +161,9 @@ void LogCallback(enum retro_log_level level, const char *fmt, ...) {
 
     // Print the first instance immediately
     switch (level) {
-    case RETRO_LOG_DEBUG: LOGI("CORE DEBUG: %s", buf); break;
+    case RETRO_LOG_DEBUG: LOGD("CORE DEBUG: %s", buf); break;
     case RETRO_LOG_INFO:  LOGI("CORE INFO: %s", buf);  break;
-    case RETRO_LOG_WARN:  LOGI("CORE WARN: %s", buf);  break;
+    case RETRO_LOG_WARN:  LOGW("CORE WARN: %s", buf);  break;
     case RETRO_LOG_ERROR: LOGE("CORE ERROR: %s", buf); break;
     default:              LOGI("CORE: %s", buf);       break;
     }
@@ -229,3 +233,4 @@ void ResizeStateBuffer(size_t newCapacity) {
   g_stateBufferSize = 0; // Reset to actual written size
   LOGI("STATE: Aligned allocation resized to %zu bytes", newCapacity);
 }
+std::atomic<bool> g_isModernDsCore{false};

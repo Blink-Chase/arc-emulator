@@ -5,6 +5,7 @@ project("arc_native")
 add_library(
         arc_native
         SHARED
+        diagnostics.cpp
         native-lib.cpp
         arc_common.cpp
         environment.cpp
@@ -24,6 +25,10 @@ add_library(
         vulkan_bridge.h)
 
 # Include libretro-common headers
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_sources(arc_native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../debug/cpp/debug_crash.cpp)
+endif()
+
 target_include_directories(arc_native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libretro-common/include)
 
 # Define Android Vulkan platform
@@ -47,3 +52,6 @@ target_link_libraries(
         ${glesv2-lib}
         ${glesv3-lib}
         ${vulkan-lib})
+
+# Compatible LOAD segments for frontend built with older NDKs too.
+target_link_options(arc_native PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--build-id=sha1")

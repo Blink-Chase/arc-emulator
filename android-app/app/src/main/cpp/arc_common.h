@@ -30,10 +30,11 @@
 #endif
 
 #define TAG "ArcNative"
-#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+#include "diagnostics.h"
+#define LOGD(...) ArcLog(ANDROID_LOG_DEBUG, __VA_ARGS__)
+#define LOGE(...) ArcLog(ANDROID_LOG_ERROR, __VA_ARGS__)
+#define LOGI(...) ArcLog(ANDROID_LOG_INFO, __VA_ARGS__)
+#define LOGW(...) ArcLog(ANDROID_LOG_WARN, __VA_ARGS__)
 
 // Interleaved stereo samples. This provides over 600 ms at 48 kHz, absorbing
 // Android scheduler and surface-transition jitter without dropping samples.
@@ -185,7 +186,9 @@ extern retro_get_system_av_info_t core_get_system_av_info;
 extern retro_get_system_info_t core_get_system_info;
 extern retro_set_controller_port_device_t core_set_controller_port_device;
 
-extern struct retro_system_av_info g_avInfo;
+extern struct retro_system_av_info g_avInfo; // emulation-thread-owned
+extern std::atomic<double> g_reportedSampleRate;
+extern std::atomic<double> g_reportedFrameRate;
 extern std::string g_systemDir;
 extern std::string g_saveDir;
 
@@ -239,3 +242,5 @@ bool set_rumble_state(unsigned port, enum retro_rumble_effect effect,
                       uint16_t strength);
 
 #endif
+
+extern std::atomic<bool> g_isModernDsCore;

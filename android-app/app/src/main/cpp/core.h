@@ -5,6 +5,7 @@
 
 // Lifecycle
 bool LoadCore(const char *libPath);
+const char *CoreLoadError();
 void UnloadCore();
 
 // Emulation Thread

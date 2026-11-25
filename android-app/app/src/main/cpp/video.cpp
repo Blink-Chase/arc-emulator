@@ -63,6 +63,7 @@ void InitBlitter() {
     glBufferData(GL_ARRAY_BUFFER, sizeof(g_quadVertices), g_quadVertices, GL_STATIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
+    LOGI("GPU vendor=%s renderer=%s version=%s", glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));
     LOGI("GL Blitter Initialized. Program: %d", g_glProgram);
 }
 
@@ -191,7 +192,7 @@ void deinitEGL() {
 
 void VideoRefreshCallback(const void *data, unsigned width, unsigned height, size_t pitch) {
     const uint64_t frameNumber = ++g_videoRefreshCount;
-    if (frameNumber % 100 == 1) {
+    if (frameNumber == 1) {
         LOGI("VIDEO: refresh #%llu data=%p size=%ux%u pitch=%zu hw=%d surface=%p",
                 (unsigned long long)frameNumber, data, width, height, pitch,
                 g_useHwRender ? 1 : 0, g_eglSurface);
@@ -290,16 +291,25 @@ void VideoRefreshCallback(const void *data, unsigned width, unsigned height, siz
         cleanupSurfaceEGL();
     }
 
+    std::unique_lock<std::mutex> softwareWindowLock(g_windowMutex);
     ANativeWindow *window = nullptr;
     {
-        std::lock_guard<std::mutex> lock(g_windowMutex);
         window = g_nativeWindow;
+        if (window) ANativeWindow_acquire(window);
     }
 
     if (!window)
         return;
 
+    struct WindowRef { ANativeWindow *value; ~WindowRef() { ANativeWindow_release(value); } } ref{window};
+    if (data == RETRO_HW_FRAME_BUFFER_VALID || !width || !height || width > 16384 || height > 16384) {
+        LOGE("Invalid software framebuffer geometry/pointer"); return;
+    }
     int format = g_pixelFormat.load();
+    const size_t bytesPerPixel = format == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2;
+    if (pitch < width * bytesPerPixel || pitch > SIZE_MAX / height) {
+        LOGE("Invalid software framebuffer pitch"); return;
+    }
     int32_t androidFormat = (format == RETRO_PIXEL_FORMAT_XRGB8888)
             ? WINDOW_FORMAT_RGBA_8888
             : WINDOW_FORMAT_RGB_565;
@@ -315,8 +325,13 @@ void VideoRefreshCallback(const void *data, unsigned width, unsigned height, siz
     ANativeWindow_Buffer buffer;
     int lockRes = ANativeWindow_lock(window, &buffer, nullptr);
     if (lockRes != 0) return;
+    if (!buffer.bits || buffer.width < static_cast<int>(width) || buffer.height < static_cast<int>(height) ||
+        buffer.stride < static_cast<int>(width) || buffer.format != androidFormat) {
+        LOGE("Native window buffer does not match requested frame geometry");
+        ANativeWindow_unlockAndPost(window); return;
+    }
 
-    const bool swapDs = g_dsSwapScreens.load() && height > 1;
+    const bool swapDs = g_isDsCore.load() && g_dsSwapScreens.load() && height > 1 && height % 2 == 0;
     auto srcRow = [&](unsigned y) -> unsigned {
         return swapDs ? (y < height / 2 ? y + height / 2 : y - height / 2) : y;
     };
@@ -353,4 +368,10 @@ void VideoRefreshCallback(const void *data, unsigned width, unsigned height, siz
     }
 
     ANativeWindow_unlockAndPost(window);
+    static bool firstPresented = false;
+    if (frameNumber == 1 || !firstPresented) {
+        firstPresented = true;
+        ArcCheckpoint("first_video_presented_ok");
+        LOGI("RENDERER software framebuffer format=%d size=%ux%u pitch=%zu", format, width, height, pitch);
+    }
 }

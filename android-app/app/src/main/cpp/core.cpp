@@ -1,5 +1,7 @@
+#include <cmath>
 #include "core.h"
 #include "audio.h"
+#include "audio_metrics.h"
 #include "environment.h"
 #include "input.h"
 #include "video.h"
@@ -8,12 +10,13 @@
 #include <fstream>
 #include <string>
 #include <malloc.h>
-#include <csignal>
-#include <csetjmp>
 #include <cerrno>
 #include <cstdint>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <vector>
+#include <cstring>
 
 int64_t ArcSteadyUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -30,122 +33,96 @@ int64_t EmuCallBlockedMs() {
 
 namespace {
     bool g_coreGameLoaded = false;
+    std::string g_coreLoadError;
 
-    struct sigaction g_prevSegvAction;
-    bool g_segvGuardActive = false;
-    bool g_segvGuardFaulted = false;
+    bool g_coreInitialized = false;
 
-    void SegvFixupHandler(int sig, siginfo_t *info, void *ucontext) {
-        (void)ucontext;
-        if (sig == SIGSEGV && info != nullptr &&
-                (info->si_code == SEGV_ACCERR || info->si_code == SEGV_MAPERR)) {
-            uintptr_t page = reinterpret_cast<uintptr_t>(info->si_addr);
-            const uintptr_t pageSize = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
-            page &= ~(pageSize - 1);
-            if (mprotect(reinterpret_cast<void *>(page), pageSize,
-                    PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-                g_segvGuardFaulted = true;
-                LOGW("STATE: fixed up protected page %p during state op", info->si_addr);
-                return;
-            }
+    bool g_modernSramWritable = false;
+    bool ModernSram(void *&data, size_t &size) {
+        auto getData = reinterpret_cast<void *(*)(unsigned)>(dlsym(g_coreHandle, "retro_get_memory_data"));
+        auto getSize = reinterpret_cast<size_t (*)(unsigned)>(dlsym(g_coreHandle, "retro_get_memory_size"));
+        if (!getData || !getSize) return false;
+        size = getSize(RETRO_MEMORY_SAVE_RAM);
+        data = getData(RETRO_MEMORY_SAVE_RAM);
+        return data && size > 0 && size <= 64 * 1024 * 1024;
+    }
+    void LoadModernSram() {
+        g_modernSramWritable = false;
+        if (!g_isModernDsCore.load()) return;
+        void *data = nullptr; size_t size = 0;
+        if (!ModernSram(data, size)) { LOGW("Modern DS SRAM is unavailable"); return; }
+        const std::string path = g_saveDir + "/cartridge.srm";
+        struct stat existing{};
+        if (stat(path.c_str(), &existing) != 0) {
+            g_modernSramWritable = errno == ENOENT;
+            return;
         }
-        sigaction(SIGSEGV, &g_prevSegvAction, nullptr);
-        raise(sig);
+        if (existing.st_size != static_cast<off_t>(size)) {
+            LOGW("Modern DS SRAM size mismatch; preserving file without loading or replacing it");
+            return;
+        }
+        FILE *file = fopen(path.c_str(), "rb");
+        if (!file) return;
+        std::vector<unsigned char> saved(size);
+        const bool complete = fread(saved.data(), 1, size, file) == size && !ferror(file);
+        fclose(file);
+        if (complete) {
+            memcpy(data, saved.data(), size);
+            g_modernSramWritable = true;
+            LOGI("Modern DS SRAM loaded: %zu bytes", size);
+        }
+    }
+    void SaveModernSram() {
+        if (!g_isModernDsCore.load() || !g_modernSramWritable) return;
+        void *data = nullptr; size_t size = 0;
+        if (!ModernSram(data, size)) return;
+        const std::string path = g_saveDir + "/cartridge.srm";
+        const std::string temp = path + ".tmp";
+        FILE *file = fopen(temp.c_str(), "wb");
+        if (!file) { LOGE("Could not stage modern DS SRAM"); return; }
+        bool ok = fwrite(data, 1, size, file) == size;
+        ok = fflush(file) == 0 && ok;
+        ok = fsync(fileno(file)) == 0 && ok;
+        ok = fclose(file) == 0 && ok;
+        if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
+        if (!ok) unlink(temp.c_str());
+        LOGI("Modern DS SRAM shutdown write: %s (%zu bytes)", ok ? "saved atomically" : "failed; previous save preserved", size);
     }
 
-    struct sigaction g_prevCoreFaultAction;
-    struct sigaction g_prevCoreFaultBusAction;
-    thread_local sigjmp_buf g_coreCallJmp;
-    thread_local volatile bool g_coreCallGuardArmed = false;
-
-    void CoreFaultHandler(int sig, siginfo_t *info, void *ucontext) {
-        (void)ucontext;
-        if ((sig == SIGSEGV || sig == SIGBUS) && g_coreCallGuardArmed) {
-            g_coreCallGuardArmed = false;
-            siglongjmp(g_coreCallJmp, sig == SIGBUS ? 2 : 1);
-        }
-        if (sig == SIGBUS) {
-            sigaction(SIGBUS, &g_prevCoreFaultBusAction, nullptr);
-        } else {
-            sigaction(SIGSEGV, &g_prevCoreFaultAction, nullptr);
-        }
-        raise(sig);
-    }
-
+    // Android owns fatal-signal handling. Jumping out of arbitrary C++/core
+    // frames skips destructors and may leave mutexes/resources corrupted.
     template <typename Fn>
     bool InvokeGuardedCoreCall(int kind, Fn &&fn) {
-        if (g_isDolphinCore.load() || g_isPcsx2Core.load()) {
-            g_coreCallStartUs.store(ArcSteadyUs());
-            fn();
-            g_coreCallStartUs.store(0);
-            return true;
-        }
-        struct sigaction action;
-        memset(&action, 0, sizeof(action));
-        action.sa_sigaction = CoreFaultHandler;
-        action.sa_flags = SA_SIGINFO | SA_NODEFER;
-        sigemptyset(&action.sa_mask);
-        struct sigaction prevSegv, prevBus;
-        if (sigaction(SIGSEGV, &action, &prevSegv) != 0 ||
-                sigaction(SIGBUS, &action, &prevBus) != 0) {
-            fn();
-            return true;
-        }
-        g_prevCoreFaultAction = prevSegv;
-        g_prevCoreFaultBusAction = prevBus;
-        if (sigsetjmp(g_coreCallJmp, 1) != 0) {
-            sigaction(SIGSEGV, &prevSegv, nullptr);
-            sigaction(SIGBUS, &prevBus, nullptr);
-            g_coreCallGuardArmed = false;
-            g_coreCallStartUs.store(0);
-            g_coreCallKind.store(0);
-            return false;
-        }
-        g_coreCallGuardArmed = true;
         g_coreCallKind.store(kind);
         g_coreCallStartUs.store(ArcSteadyUs());
         fn();
-        g_coreCallGuardArmed = false;
         g_coreCallStartUs.store(0);
         g_coreCallKind.store(0);
-        sigaction(SIGSEGV, &prevSegv, nullptr);
-        sigaction(SIGBUS, &prevBus, nullptr);
         return true;
     }
-
-    class ScopedSigsegvFixup {
-    public:
-        ScopedSigsegvFixup() {
-            if (g_segvGuardActive)
-                return;
-            struct sigaction action;
-            memset(&action, 0, sizeof(action));
-            action.sa_sigaction = SegvFixupHandler;
-            action.sa_flags = SA_SIGINFO | SA_NODEFER;
-            sigemptyset(&action.sa_mask);
-            if (sigaction(SIGSEGV, &action, &g_prevSegvAction) == 0) {
-                g_segvGuardActive = true;
-                armed = true;
-            }
-        }
-        ~ScopedSigsegvFixup() {
-            if (armed && g_segvGuardActive) {
-                sigaction(SIGSEGV, &g_prevSegvAction, nullptr);
-                g_segvGuardActive = false;
-            }
-        }
-        bool armed = false;
-    };
 } // namespace
 
+const char *CoreLoadError() { return g_coreLoadError.c_str(); }
+
 bool LoadCore(const char *libPath) {
+    g_coreLoadError.clear();
     UnloadCore();
+    g_isModernDsCore.store(false);
 
     g_useHwRender = false;
+    g_useVulkan = false;
+    g_hwRender = {};
+    g_avInfo = {};
+    g_reportedSampleRate.store(0);
+    g_reportedFrameRate.store(0);
+    g_pixelFormat.store(RETRO_PIXEL_FORMAT_0RGB1555);
     g_coreVariables.clear();
+    ArcCheckpoint("core_library_load_begin");
     g_coreHandle = dlopen(libPath, RTLD_NOW | RTLD_LOCAL);
     if (!g_coreHandle) {
-        LOGE("Failed to load core: %s", dlerror());
+        const char *error = dlerror();
+        g_coreLoadError = error ? error : "Unknown dlopen failure";
+        LOGE("Failed to load core: %s", g_coreLoadError.c_str());
         return false;
     }
     g_isDolphinCore.store(std::string(libPath).find("dolphin") != std::string::npos);
@@ -162,6 +139,7 @@ bool LoadCore(const char *libPath) {
     // DualShock announced on port 0, which is what makes it read input at all.
     g_isSwanStationCore.store(std::string(libPath).find("swanstation") != std::string::npos);
 
+    ArcCheckpoint("core_library_loaded_ok");
     LOGI("Core opened successfully");
 
     core_init = (retro_init_t)dlsym(g_coreHandle, "retro_init");
@@ -183,6 +161,27 @@ bool LoadCore(const char *libPath) {
     core_get_system_info = (retro_get_system_info_t)dlsym(g_coreHandle, "retro_get_system_info");
     core_set_controller_port_device = (retro_set_controller_port_device_t)dlsym(g_coreHandle, "retro_set_controller_port_device");
 
+    auto apiVersion = reinterpret_cast<unsigned (*)()>(dlsym(g_coreHandle, "retro_api_version"));
+    if (!apiVersion || apiVersion() != RETRO_API_VERSION || !core_init || !core_deinit ||
+        !core_load_game || !core_unload_game || !core_run || !core_get_system_info ||
+        !core_get_system_av_info || !core_set_environment || !core_set_video_refresh ||
+        !core_set_audio_sample || !core_set_audio_sample_batch || !core_set_input_poll || !core_set_input_state) {
+        g_coreLoadError = "Invalid Libretro API or missing required core functions";
+        LOGE("%s", g_coreLoadError.c_str());
+        dlclose(g_coreHandle); g_coreHandle = nullptr;
+        ArcCheckpoint("core_interface_failed");
+        return false;
+    }
+    struct retro_system_info actual = {};
+    core_get_system_info(&actual);
+    g_isModernDsCore.store(actual.library_name && std::strcmp(actual.library_name, "melonDS DS") == 0);
+    LOGI("IDENTITY name=%s version=%s extensions=%s fullpath=%d page_size=%ld",
+         actual.library_name ? actual.library_name : "unknown",
+         actual.library_version ? actual.library_version : "unknown",
+         actual.valid_extensions ? actual.valid_extensions : "unknown",
+         actual.need_fullpath, sysconf(_SC_PAGESIZE));
+    ArcCheckpoint("core_interface_validated_ok");
+    ArcCheckpoint("callbacks_registration_begin");
     if (core_set_environment) core_set_environment(EnvironmentCallback);
     if (core_set_video_refresh) core_set_video_refresh(VideoRefreshCallback);
     if (core_set_audio_sample) core_set_audio_sample(AudioSampleCallback);
@@ -202,6 +201,7 @@ bool LoadCore(const char *libPath) {
     if (!core_set_input_poll)
         LOGE("INPUT_DIAG: retro_set_input_poll MISSING");
 
+    ArcCheckpoint("callbacks_registered_ok");
     LOGI("Core loaded: %s", libPath);
     return true;
 }
@@ -217,6 +217,7 @@ void UnloadCore() {
             g_coreHandle = nullptr;
         } else {
             if (g_coreGameLoaded && core_unload_game) {
+                SaveModernSram();
                 LOGI("UNLOAD: calling retro_unload_game");
                 const bool unloadOk = InvokeGuardedCoreCall(3, [&]() {
                     core_unload_game();
@@ -227,7 +228,7 @@ void UnloadCore() {
                     g_coreHandle = nullptr;
                 }
             }
-            if (g_coreHandle && core_deinit) {
+            if (g_coreHandle && core_deinit && g_coreInitialized) {
                 LOGI("UNLOAD: calling retro_deinit");
                 const bool deinitOk = InvokeGuardedCoreCall(4, [&]() {
                     core_deinit();
@@ -246,6 +247,7 @@ void UnloadCore() {
         }
     }
     g_coreGameLoaded = false;
+    g_coreInitialized = false;
     g_isDolphinCore.store(false);
     g_isPcsx2Core.store(false);
     g_isDsCore.store(false);
@@ -285,6 +287,9 @@ void EmuThreadFunc() {
     bool swanStationControllerConfigured = false;
     bool eglInitialized = false;
     bool gameLoaded = false;
+    bool firstRunCompleted = false;
+    bool firstVideoCompleted = false;
+
 
     while (g_isRunning.load()) {
         g_lastEmuHeartbeatMs.load();
@@ -339,8 +344,6 @@ void EmuThreadFunc() {
                                 size_t bytesRead = fread(g_stateBuffer, 1, expectedSize, f);
                                 if (bytesRead == expectedSize) {
                                     g_stateBufferSize = bytesRead;
-                                    g_segvGuardFaulted = false;
-                                    ScopedSigsegvFixup segvGuard;
                                     bool restored = core_unserialize(g_stateBuffer, bytesRead);
                                     if (restored) {
                                         success = true;
@@ -385,27 +388,44 @@ void EmuThreadFunc() {
         // 2. GAME LOADING
         if (g_loadRequested.load()) {
             ResetDiskControl();
-            if (core_init) core_init();
+            ArcCheckpoint("core_init_begin");
+            if (core_init) { core_init(); g_coreInitialized = true; }
+            ArcCheckpoint("core_initialized_ok");
             struct retro_system_info system_info = {};
             if (core_get_system_info) core_get_system_info(&system_info);
 
             struct retro_game_info game_info = {};
             game_info.path = g_romPath.c_str();
 
+            // Libretro data is valid through retro_load_game; persistent-content overrides are not advertised.
             std::vector<char> romData;
+            ArcCheckpoint("game_data_prepare_begin");
             if (!system_info.need_fullpath) {
                 std::ifstream file(g_romPath, std::ios::binary | std::ios::ate);
                 if (file.is_open()) {
                     std::streamsize size = file.tellg();
                     file.seekg(0, std::ios::beg);
                     if (size > 0) {
-                        romData.resize(size);
-                        file.read(romData.data(), size);
+                        try { romData.resize(size); } catch (const std::bad_alloc &) {
+                            LOGE("ROM memory allocation failed");
+                            g_gameLoadComplete.store(true); g_isRunning.store(false); break;
+                        }
+                        if (!file.read(romData.data(), size)) {
+                            LOGE("ROM read failed or truncated");
+                            g_gameLoadComplete.store(true); g_isRunning.store(false); break;
+                        }
                         game_info.data = (const void *)romData.data();
                         game_info.size = size;
                     }
                 }
             }
+
+            if (!system_info.need_fullpath && (!game_info.data || !game_info.size)) {
+                LOGE("ROM was empty or inaccessible; refusing retro_load_game");
+                g_gameLoadComplete.store(true); g_isRunning.store(false); break;
+            }
+            LOGI("RENDERER hw=%d vulkan=%d", g_useHwRender ? 1 : 0, g_useVulkan ? 1 : 0);
+            ArcCheckpoint("game_data_prepared_ok");
 
             // Pre-load controller assignment.
             //
@@ -433,10 +453,11 @@ void EmuThreadFunc() {
                      "(swanstation=1)", deviceType);
             }
 
+            ArcCheckpoint("rom_load_begin");
             LOGI("CORE: calling retro_load_game");
             g_coreGameLoaded = false;
             bool loaded = core_load_game && core_load_game(&game_info);
-            if (!loaded && vulkanRequested()) {
+            if (!loaded && g_isPcsx2Core.load() && vulkanRequested()) {
                 LOGW("CORE: Vulkan attempt failed; retrying with SW");
                 core_deinit();
                 if (g_vulkanInitialized)
@@ -450,13 +471,16 @@ void EmuThreadFunc() {
                 loaded = core_load_game && core_load_game(&game_info);
             }
             if (loaded) {
+                LOGI("RENDERER after_load hw=%d vulkan=%d", g_useHwRender ? 1 : 0, g_useVulkan ? 1 : 0);
+                ArcCheckpoint("rom_loaded_ok");
                 LOGI("CORE: retro_load_game returned successfully");
                 g_coreGameLoaded = true;
+                LoadModernSram();
                 gameLoaded = true;
                 RefreshDiskControlState();
 
                 // Setup EGL & invoke context_reset ONCE right after retro_load_game finishes
-                if (g_useHwRender && !g_useVulkan && g_nativeWindow && !eglInitialized) {
+                if (g_useHwRender && !g_useVulkan && !eglInitialized) {
                     std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
                     if (setupEGL()) {
                         eglInitialized = true;
@@ -488,6 +512,8 @@ void EmuThreadFunc() {
 
                 if (core_get_system_av_info) {
                     core_get_system_av_info(&g_avInfo);
+                    g_reportedSampleRate.store(g_avInfo.timing.sample_rate);
+                    g_reportedFrameRate.store(g_avInfo.timing.fps);
                     if (g_avInfo.timing.fps > 0.0)
                         targetFrameMs = 1000.0 / g_avInfo.timing.fps;
                     LOGI("INPUT_DIAG: av_info fps=%.4f sample_rate=%.1f size=%ux%u",
@@ -548,7 +574,9 @@ void EmuThreadFunc() {
         }
 
         // 3. WINDOW & EGL SETUP FOR LATE-ATTACHED SURFACES
-        if (!g_nativeWindow) {
+        bool hasWindow;
+        { std::lock_guard<std::mutex> windowLock(g_windowMutex); hasWindow = g_nativeWindow != nullptr; }
+        if (!hasWindow) {
             // DIAG: the loop spins here forever when no SurfaceView is attached,
             // which means retro_run() is never reached and the core never polls
             // input - the exact "no buttons work" symptom. Log once, loudly.
@@ -604,6 +632,7 @@ void EmuThreadFunc() {
         // 5. CORE EXECUTION
         if (core_run) {
             if (!loggedFirstRun) {
+                ArcCheckpoint("first_retro_run_begin");
                 LOGI("CORE: entering first retro_run");
                 loggedFirstRun = true;
             }
@@ -618,6 +647,19 @@ void EmuThreadFunc() {
                 g_coreWedged.store(true);
                 g_isRunning.store(false);
                 break;
+            }
+            if (g_audioMetricsEnabled.load(std::memory_order_relaxed))
+                ArcRecordMaximum(g_audioMaxRunUs,
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - runStarted).count());
+            if (g_firstAudioPending.exchange(false)) ArcCheckpoint("first_audio_received_ok");
+            if (!firstVideoCompleted && g_videoRefreshCount.load() > 0) {
+                firstVideoCompleted = true;
+                ArcCheckpoint("first_video_callback_completed_ok");
+            }
+            if (!firstRunCompleted) {
+                firstRunCompleted = true;
+                ArcCheckpoint("first_retro_run_completed_ok");
             }
             if (!dolphinStarted) {
                 dolphinStarted = true;
@@ -652,6 +694,11 @@ void EmuThreadFunc() {
             g_forceOneRun.store(false);
         }
 
+        // SET_SYSTEM_AV_INFO takes effect for this frame's pacing as soon as
+        // the callback returns. Audio retains the accepted, unchanged rate.
+        const double reportedFps = g_reportedFrameRate.load();
+        if (std::isfinite(reportedFps) && reportedFps >= 1 && reportedFps <= 1000)
+            targetFrameMs = 1000.0 / reportedFps;
         // 6. TIMING & FPS
         auto now = std::chrono::steady_clock::now();
         if (!g_fastForward.load()) {
@@ -675,7 +722,9 @@ void EmuThreadFunc() {
     }
 
     if (g_useHwRender && eglInitialized) deinitEGL();
+    ArcCheckpoint("core_teardown_begin");
     UnloadCore();
+    ArcCheckpoint("core_teardown_completed_ok");
     LOGI("Emulation thread exiting");
 }
 

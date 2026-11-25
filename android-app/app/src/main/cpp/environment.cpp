@@ -1,4 +1,6 @@
 #include "environment.h"
+#include "ds_options.h"
+#include "av_policy.h"
 #include "vulkan_bridge.h"
 #include <cctype>
 #include <cstring>
@@ -40,6 +42,15 @@ namespace {
 
 // Scan a retro_core_option_value[] for the Vulkan renderer value. Doubles as
 // the ENABLE_VULKAN capability probe: no value => no Vulkan in this build.
+    void ResolveDsTouch(const retro_core_option_value *values, const char *key) {
+      if (g_isModernDsCore.load()) {
+        if (const char *value = ArcModernDsValue(key, values)) g_coreVariables[key] = value;
+        return;
+      }
+      if (!g_isDsCore.load() || !key || std::strcmp(key, "melonds_touch_mode") != 0) return;
+      if (const char *touch = ArcDsTouchValue(values)) g_coreVariables[key] = touch;
+    }
+
     void ResolveRendererFromValues(const struct retro_core_option_value *values,
             const char *key) {
       if (!key || !values || std::string(key) != "pcsx2_renderer")
@@ -268,19 +279,49 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
     case (4 | RETRO_ENVIRONMENT_EXPERIMENTAL):
       return true;
     case RETRO_ENVIRONMENT_SHUTDOWN:
-      LOGD("SHUTDOWN");
+      LOGI("Core requested orderly shutdown");
+      g_isRunning.store(false);
           return true;
+    case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
+      // The contract requires synchronous adoption before subsequent callbacks
+      // in this same retro_run; never queue reconfiguration and return true.
+      const auto *requested = static_cast<const retro_system_av_info *>(data);
+      const bool inRun = g_coreCallKind.load() == 1 &&
+          std::this_thread::get_id() == g_emuThreadId;
+      if (requested) {
+        char value[256];
+        snprintf(value, sizeof(value), "base=%ux%u max=%ux%u aspect=%.9g fps=%.12g sample=%.12g",
+            requested->geometry.base_width, requested->geometry.base_height,
+            requested->geometry.max_width, requested->geometry.max_height,
+            requested->geometry.aspect_ratio, requested->timing.fps, requested->timing.sample_rate);
+        ArcOption("frontend_av_request", value); // deduplicated bounded snapshot
+      }
+      const char *reason = ArcApplySystemAvInfo(g_avInfo, requested,
+          !g_useHwRender && !g_useVulkan, inRun);
+      ArcOption("frontend_av_result", reason ? reason : "accepted synchronously");
+      if (reason) return false;
+      g_reportedSampleRate.store(g_avInfo.timing.sample_rate);
+      g_reportedFrameRate.store(g_avInfo.timing.fps);
+      return true;
+    }
+    case RETRO_ENVIRONMENT_SET_ROTATION:
+      return data && *static_cast<unsigned *>(data) == 0;
+    case RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION:
+      if (!data) return false;
+      *static_cast<unsigned *>(data) = 0; // SET_MESSAGE only; no extended message promises.
+      return true;
     case RETRO_ENVIRONMENT_SET_GEOMETRY: {
       if (!data)
         return false;
-      struct retro_game_geometry *geom = (struct retro_game_geometry *)data;
-      static unsigned last_w = 0, last_h = 0;
-      if (geom->base_width != last_w || geom->base_height != last_h) {
-        LOGI("SET_GEOMETRY called: %dx%d", geom->base_width, geom->base_height);
-        last_w = geom->base_width;
-        last_h = geom->base_height;
-      }
-      return true;
+      if (std::this_thread::get_id() != g_emuThreadId || g_useHwRender || g_useVulkan) return false;
+      const auto *geometry = static_cast<const retro_game_geometry *>(data);
+      auto requested = g_avInfo;
+      // SET_GEOMETRY ignores max dimensions by contract.
+      requested.geometry.base_width = geometry->base_width;
+      requested.geometry.base_height = geometry->base_height;
+      requested.geometry.aspect_ratio = geometry->aspect_ratio;
+      const char *reason = ArcApplySystemAvInfo(g_avInfo, &requested, true, true);
+      return reason == nullptr;
     }
     case RETRO_ENVIRONMENT_GET_OVERSCAN:
       if (data) {
@@ -298,6 +339,7 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
     case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
       if (data) {
         LOGD("SET_PIXEL_FORMAT: %d", *(int *)data);
+        if (*(int *)data < RETRO_PIXEL_FORMAT_0RGB1555 || *(int *)data > RETRO_PIXEL_FORMAT_RGB565) return false;
         g_pixelFormat.store(*(int *)data);
         return true;
       }
@@ -305,7 +347,7 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
     case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
       if (data && !g_systemDir.empty()) {
         *(const char **)data = g_systemDir.c_str();
-        LOGD("GET_SYSTEM_DIRECTORY: %s", g_systemDir.c_str());
+        ArcOption("frontend_system_directory", g_systemDir.c_str());
         return true;
       }
           return false;
@@ -347,7 +389,7 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
           return false;
     case RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK:
     case RETRO_ENVIRONMENT_SET_AUDIO_CALLBACK:
-      return data != nullptr;
+      return g_isModernDsCore.load() ? false : data != nullptr;
     case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
       if (data) {
         LOGD("GET_CORE_OPTIONS_VERSION");
@@ -361,7 +403,8 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
 
       // Reject HW render ONLY for software-only DS cores
       if (g_isDsCore.load()) {
-        LOGI("SET_HW_RENDER rejected for software DS core");
+        LOGW("SET_HW_RENDER rejected: DS hardware context type=%u unsupported by frontend; core must use software",
+             static_cast<retro_hw_render_callback *>(data)->context_type);
         return false;
       }
 
@@ -372,6 +415,14 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
       if (hw->context_type == RETRO_HW_CONTEXT_VULKAN &&
               !vulkanAcceptHwRenderRequest()) {
         LOGW("SET_HW_RENDER: Vulkan unavailable; core must fall back");
+        return false;
+      }
+
+      if (hw->context_type != RETRO_HW_CONTEXT_VULKAN &&
+          hw->context_type != RETRO_HW_CONTEXT_OPENGLES2 &&
+          hw->context_type != RETRO_HW_CONTEXT_OPENGLES3 &&
+          hw->context_type != RETRO_HW_CONTEXT_OPENGLES_VERSION) {
+        LOGW("Unsupported hardware context type %u", hw->context_type);
         return false;
       }
 
@@ -473,6 +524,7 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
             }
             ResolveFastmemFromValues(option->values, option->key);
             ResolveRendererFromValues(option->values, option->key);
+            ResolveDsTouch(option->values, option->key);
           }
           ApplyAmigaCompatibilityProfile();
           if (g_isDolphinCore.load()) {
@@ -505,6 +557,7 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
           }
           ResolveFastmemFromValues(option->values, option->key);
           ResolveRendererFromValues(option->values, option->key);
+            ResolveDsTouch(option->values, option->key);
         }
       }
       ApplyAmigaCompatibilityProfile();
@@ -537,6 +590,7 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
                   option->default_value != nullptr) {
             g_coreVariables.emplace(option->key, option->default_value);
           }
+          ResolveDsTouch(option->values, option->key);
         }
       }
       ApplyAmigaCompatibilityProfile();
@@ -572,6 +626,10 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
         }
         if (key == "pcsx2_fastmem") {
           ResolveFastmemFromLegacy(received[count].value);
+        }
+        if (g_isDsCore.load() && key == "melonds_touch_mode") {
+          auto touch = ArcDsLegacyTouchValue(received[count].value);
+          if (!touch.empty()) g_coreVariables[key] = touch;
         }
 
         count++;
@@ -632,9 +690,13 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
     case RETRO_ENVIRONMENT_GET_VARIABLE: {
       if (!data) return false;
       struct retro_variable *var = (struct retro_variable *)data;
+      var->value = nullptr;
+      struct EffectiveOptionLog {
+        retro_variable *variable;
+        ~EffectiveOptionLog() { ArcOption(variable->key, variable->value); }
+      } effectiveLog{var};
       if (var->key) {
         std::string key(var->key);
-        LOGI("GET_VARIABLE requested: %s", key.c_str());
 
         // SwanStation Intelligent Fallback for any swanstation_ key
         if (key.rfind("swanstation_", 0) == 0) {
@@ -669,7 +731,7 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
         }
         if (key != "pcsx2_renderer" && key != "pcsx2_fastmem" &&
                 key != "melonds_screen_layout" && key != "desmume_screens_layout" &&
-                key != "melonds_touch_mode" && key != "desmume_pointer_type" &&
+                key != "desmume_pointer_type" &&
                 key != "desmume_pointer_mouse") {
           if (g_coreVariables.find(key) != g_coreVariables.end()) {
             var->value = g_coreVariables[key].c_str();
@@ -702,11 +764,6 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
         if (std::string(var->key) == "desmume_screens_layout") {
           static const char *dsCoreLayout = "top/bottom";
           var->value = dsCoreLayout;
-          return true;
-        }
-        if (std::string(var->key) == "melonds_touch_mode") {
-          static const char *dsTouchMode = "Touchscreen";
-          var->value = dsTouchMode;
           return true;
         }
         if (std::string(var->key) == "melonds_boot_directly") {
@@ -773,7 +830,7 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
           return false;
     case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
       if (data) {
-        *(unsigned *)data = RETRO_HW_CONTEXT_OPENGLES3;
+        *(unsigned *)data = g_isDsCore.load() ? RETRO_HW_CONTEXT_NONE : RETRO_HW_CONTEXT_OPENGLES3;
         return true;
       }
           return false;

@@ -1,6 +1,10 @@
+#include "ds_options.h"
+#include <cmath>
 #include <unistd.h>
 #include <algorithm>
 #include "audio.h"
+#include "audio_ring.h"
+#include "audio_metrics.h"
 #include "core.h"
 #include "environment.h"
 #include "input.h"
@@ -9,6 +13,15 @@
 #include "vulkan_bridge.h"
 
 extern "C" {
+JNIEXPORT void JNICALL Java_com_blinkchase_arc_MainActivity_nativeConfigureDiagnostics(
+    JNIEnv *env, jobject, jstring file) {
+  const char *path = env->GetStringUTFChars(file, nullptr);
+  if (path) { ArcDiagnosticOpen(path); env->ReleaseStringUTFChars(file, path); }
+  LOGI("Runtime page_size=%ld", sysconf(_SC_PAGESIZE));
+}
+JNIEXPORT jboolean JNICALL Java_com_blinkchase_arc_MainActivity_nativeSessionStopped(
+    JNIEnv *, jobject) { return !g_emuThreadActive.load() && !g_coreWedged.load(); }
+
 
 // Stopping the emulation thread is the only safe way to end a session: that
 // thread closes the core itself (UnloadCore() at the end of EmuThreadFunc), so
@@ -18,6 +31,8 @@ extern "C" {
 // re-entering such a core (reset/unload) is what used to crash the process.
 // Returns false when the thread had to be abandoned - the caller must then not
 // start another core session in this process.
+static std::mutex dsLayoutMutex;
+
 static bool StopEmuThread(unsigned timeoutMs) {
   g_isRunning.store(false);
   g_resetRequested.store(false);
@@ -75,35 +90,22 @@ Java_com_blinkchase_arc_MainActivity_setSystemDirectories(JNIEnv *env,
 
 JNIEXPORT jstring JNICALL Java_com_blinkchase_arc_MainActivity_loadCore(
     JNIEnv *env, jobject thiz, jstring corePath) {
-  if (g_coreWedged.load()) {
-    LOGW("CORE: previous emulation session was wedged - force resetting state");
-    g_coreWedged.store(false);
-    StopEmuThread(1000);
-    UnloadCore();
+  if (g_coreWedged.load() || !StopEmuThread(4000)) {
+    LOGE("Refusing core replacement: previous thread is still active; reopen Arc");
+    return env->NewStringUTF("Previous core is unresponsive. Close and reopen Arc before launching another game.");
   }
   const char *path = env->GetStringUTFChars(corePath, 0);
   bool success = LoadCore(path);
   env->ReleaseStringUTFChars(corePath, path);
-  return success ? nullptr : env->NewStringUTF("Failed to load core");
+  return success ? nullptr : env->NewStringUTF(CoreLoadError());
 }
 
 JNIEXPORT jboolean JNICALL Java_com_blinkchase_arc_MainActivity_nativeLoadGame(
     JNIEnv *env, jobject thiz, jstring romPath) {
-  if (g_coreWedged.load()) {
-    LOGW("CORE: forcing reset of wedged session on new game load");
-    g_coreWedged.store(false);
-    StopEmuThread(1000);
-    UnloadCore();
+  if (g_coreWedged.load() || ((g_emuThreadActive.load() || g_isRunning.load()) && !StopEmuThread(4000))) {
+    LOGE("Refusing game load: previous core is still active; reopen Arc");
+    return JNI_FALSE;
   }
-  if (g_emuThreadActive.load() || g_isRunning.load()) {
-    if (!StopEmuThread(4000)) {
-      LOGW("CORE: previous emulation thread will not stop gracefully - force stopping");
-      g_isRunning.store(false);
-      g_emuThreadActive.store(false);
-      UnloadCore();
-    }
-  }
-
   // Reset State
   g_isPaused.store(false);
   g_forceOneRun.store(false);
@@ -115,6 +117,7 @@ JNIEXPORT jboolean JNICALL Java_com_blinkchase_arc_MainActivity_nativeLoadGame(
   g_audioReadPos = 0;
   g_currentFps = 0;
   g_audioSamplesTotal = 0;
+  ResetAudioMetrics();
   g_audioStartTime = 0;
   g_analogX = 0;
   g_analogY = 0;
@@ -163,6 +166,7 @@ JNIEXPORT jboolean JNICALL Java_com_blinkchase_arc_MainActivity_nativeLoadGame(
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   LOGE("CORE: timed out waiting for retro_load_game");
+  StopEmuThread(1000);
   return JNI_FALSE;
 }
 
@@ -227,15 +231,13 @@ JNIEXPORT void JNICALL Java_com_blinkchase_arc_MainActivity_nativeQuitGame(
 }
 
 void toggleDsScreenLayout() {
+  std::lock_guard<std::mutex> layoutLock(dsLayoutMutex);
   if (g_dsScreenLayout.empty() || g_dsScreenLayout == "Top/Bottom") {
     g_dsScreenLayout = "Bottom/Top";
   } else {
     g_dsScreenLayout = "Top/Bottom";
   }
-  auto it = g_coreVariables.find("melonds_screen_layout");
-  if (it != g_coreVariables.end()) it->second = g_dsScreenLayout;
-  auto it2 = g_coreVariables.find("desmume_screens_layout");
-  if (it2 != g_coreVariables.end()) it2->second = g_dsScreenLayout;
+  // Presentation uses the atomic swap flag; never mutate the core option map from the UI thread.
   // Same contract as nativeSetDsScreenLayout(): the blit path performs the
   // visible flip, the core stays pinned to "Top/Bottom", and swapping screens
   // must not reset the game or re-announce the option.
@@ -317,30 +319,31 @@ JNIEXPORT void JNICALL Java_com_blinkchase_arc_MainActivity_setFastForward(
   g_fastForward.store(enabled);
 }
 
+JNIEXPORT void JNICALL Java_com_blinkchase_arc_MainActivity_nativeSetAudioDiagnostics(
+    JNIEnv *, jobject, jboolean enabled) {
+  g_audioMetricsEnabled.store(enabled);
+  g_audioLastCallbackUs.store(0);
+}
+JNIEXPORT jlongArray JNICALL Java_com_blinkchase_arc_MainActivity_nativeAudioDiagnostics(
+    JNIEnv *env, jobject) {
+  const jlong metrics[] = {g_audioOverflows.load(), g_audioDroppedFrames.load(),
+      g_audioMaxCallbackGapUs.load(), g_audioMaxRunUs.load(), g_audioSamplesTotal.load() / 2};
+  jlongArray result = env->NewLongArray(5);
+  if (result) env->SetLongArrayRegion(result, 0, 5, metrics);
+  return result;
+}
+
 JNIEXPORT jint JNICALL Java_com_blinkchase_arc_MainActivity_getAudioSamples(
     JNIEnv *env, jobject thiz, jshortArray buffer, jint maxSamples) {
-  int writePos = g_audioWritePos.load();
-  int readPos = g_audioReadPos.load();
-  int available = (writePos >= readPos)
-                      ? (writePos - readPos)
-                      : (AUDIO_BUFFER_SIZE - readPos + writePos);
-
-  int toRead = available > maxSamples ? maxSamples : available;
-  if (toRead <= 0)
-    return 0;
-
+  if (!buffer || maxSamples <= 0) return 0;
+  const int limit = std::min(maxSamples, env->GetArrayLength(buffer)) & ~1;
+  if (limit == 0 || g_audioReadPos.load() == g_audioWritePos.load()) return 0;
   jshort *nativeBuffer = env->GetShortArrayElements(buffer, nullptr);
-  if (!nativeBuffer)
-    return 0;
-
-  for (int i = 0; i < toRead; i++) {
-    nativeBuffer[i] = g_audioRingBuffer[readPos];
-    readPos = (readPos + 1) % AUDIO_BUFFER_SIZE;
-  }
-
-  g_audioReadPos.store(readPos);
+  if (!nativeBuffer) return 0;
+  const size_t count = ArcReadStereoSamples(g_audioRingBuffer, AUDIO_BUFFER_SIZE,
+      g_audioWritePos, g_audioReadPos, nativeBuffer, limit);
   env->ReleaseShortArrayElements(buffer, nativeBuffer, 0);
-  return toRead;
+  return static_cast<jint>(count);
 }
 
 JNIEXPORT jboolean JNICALL Java_com_blinkchase_arc_MainActivity_saveState(
@@ -396,15 +399,16 @@ Java_com_blinkchase_arc_MainActivity_getNativeFps(JNIEnv *env, jobject thiz) {
 JNIEXPORT jdouble JNICALL
 Java_com_blinkchase_arc_MainActivity_getGameSampleRate(JNIEnv *env,
                                                                 jobject thiz) {
-  if (g_avInfo.timing.sample_rate > 0)
-    return g_avInfo.timing.sample_rate;
+  const double rate = g_reportedSampleRate.load();
+  if (std::isfinite(rate) && rate >= 1000 && rate <= 384000) return rate;
   return g_isDolphinCore.load() ? 48000.0 : 44100.0;
 }
 
 JNIEXPORT jdouble JNICALL
 Java_com_blinkchase_arc_MainActivity_getGameFrameRate(JNIEnv *env,
                                                        jobject thiz) {
-  return g_avInfo.timing.fps > 0.0 ? g_avInfo.timing.fps : 60.0;
+  const double fps = g_reportedFrameRate.load();
+  return std::isfinite(fps) && fps >= 1 && fps <= 1000 ? fps : 60.0;
 }
 
 JNIEXPORT jint JNICALL
@@ -421,7 +425,10 @@ Java_com_blinkchase_arc_MainActivity_nativeOnSurfaceCreated(JNIEnv *env,
                                                              jobject surface) {
   std::lock_guard<std::mutex> lock(g_windowMutex);
   if (surface) {
-    g_nativeWindow = ANativeWindow_fromSurface(env, surface);
+    ANativeWindow *next = ANativeWindow_fromSurface(env, surface);
+    if (next == g_nativeWindow) { ANativeWindow_release(next); return; }
+    if (g_nativeWindow) ANativeWindow_release(g_nativeWindow);
+    g_nativeWindow = next;
     g_prevWidth = 0;
     g_prevHeight = 0;
     g_prevFormat = 0;
@@ -539,8 +546,8 @@ JNIEXPORT void JNICALL Java_com_blinkchase_arc_MainActivity_setTouchInput(
   // physical spot inside the core's own frame. Without this, touch would work
   // but would be mirrored vertically after a swap.
   const int16_t outY =
-      g_isDsCore.load() && g_dsSwapScreens.load()
-          ? static_cast<int16_t>(-y)
+      g_isDsCore.load()
+          ? ArcDsPointerY(y, g_isModernDsCore.load(), g_dsSwapScreens.load())
           : static_cast<int16_t>(y);
   const bool isPressed = pressed == JNI_TRUE;
   if (g_isAmigaCore.load()) {
@@ -562,15 +569,13 @@ JNIEXPORT void JNICALL Java_com_blinkchase_arc_MainActivity_setTouchInput(
 
 JNIEXPORT void JNICALL
 Java_com_blinkchase_arc_MainActivity_nativeSetDsScreenLayout(JNIEnv *env, jobject thiz, jstring layout) {
+  std::lock_guard<std::mutex> layoutLock(dsLayoutMutex);
   const char *chars = env->GetStringUTFChars(layout, nullptr);
   if (chars) {
     g_dsScreenLayout = chars;
     env->ReleaseStringUTFChars(layout, chars);
   }
-  auto it = g_coreVariables.find("melonds_screen_layout");
-  if (it != g_coreVariables.end()) it->second = g_dsScreenLayout;
-  auto it2 = g_coreVariables.find("desmume_screens_layout");
-  if (it2 != g_coreVariables.end()) it2->second = g_dsScreenLayout;
+  // Presentation uses the atomic swap flag; never mutate the core option map from the UI thread.
   // The blit path (video.cpp) owns the visible flip. No g_resetRequested here:
   // a screen swap is not a game reset. g_variablesUpdated is deliberately NOT
   // raised either - the core is pinned to "Top/Bottom" in the environment
