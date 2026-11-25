@@ -1,7 +1,9 @@
 package com.blinkchase.arc
 
+import android.os.Environment
 import android.util.Log
 import java.io.File
+import java.net.URLDecoder
 
 object RomScanner {
     private val supportedRomExtensions = setOf(
@@ -84,18 +86,67 @@ object RomScanner {
     fun duplicateKey(name: String, platform: Platform): Pair<String, Platform> =
         Pair(normalizeGameTitle(name), platform)
 
-    fun deduplicate(games: List<GameFile>): List<GameFile> =
-        games.sortedBy { it.path }.distinctBy { duplicateKey(it.name, it.platform) }
+    fun existingEquivalent(scanned: GameFile, library: List<GameFile>): GameFile? =
+        library.firstOrNull { duplicateKey(it.name, it.platform) == duplicateKey(scanned.name, scanned.platform) }
 
-    fun scan(directory: File): List<GameFile> {
+    fun areSameFile(path1: String, path2: String): Boolean {
+        if (path1 == path2) return true
+        val resolved1 = resolveToCanonicalPath(path1)
+        val resolved2 = resolveToCanonicalPath(path2)
+        return resolved1 != null && resolved2 != null && resolved1.equals(resolved2, ignoreCase = true)
+    }
+
+    internal fun resolveToCanonicalPathStatic(pathStr: String): String? = resolveToCanonicalPath(pathStr)
+
+    private fun resolveToCanonicalPath(pathStr: String): String? {
+        if (pathStr.startsWith("content://")) {
+            val decoded = runCatching { URLDecoder.decode(pathStr, "UTF-8") }.getOrDefault(pathStr)
+            if (decoded.contains("com.android.externalstorage.documents") && decoded.contains("primary:")) {
+                val relativePath = decoded.substringAfter("primary:").substringBefore('?')
+                val base = runCatching { Environment.getExternalStorageDirectory().absolutePath }.getOrDefault("/storage/emulated/0")
+                return File(base, relativePath).absolutePath
+            }
+            return null
+        }
+        return runCatching { File(pathStr).absolutePath }.getOrNull()
+    }
+
+    fun deduplicate(games: List<GameFile>): List<GameFile> {
+        val grouped = games.groupBy { duplicateKey(it.name, it.platform) }
+        val result = mutableListOf<GameFile>()
+        for ((_, group) in grouped) {
+            val best = group.minWithOrNull(Comparator { a, b ->
+                val aExists = a.path.startsWith("content://") || File(a.path).exists()
+                val bExists = b.path.startsWith("content://") || File(b.path).exists()
+                if (aExists != bExists) {
+                    if (aExists) -1 else 1
+                } else {
+                    val aIsArchive = a.path.substringAfterLast('.', "").lowercase() in setOf("zip", "chd", "7z", "rar")
+                    val bIsArchive = b.path.substringAfterLast('.', "").lowercase() in setOf("zip", "chd", "7z", "rar")
+                    if (aIsArchive != bIsArchive) {
+                        if (aIsArchive) -1 else 1
+                    } else {
+                        a.path.compareTo(b.path)
+                    }
+                }
+            })
+            if (best != null) {
+                result.add(best)
+            }
+        }
+        return result
+    }
+
+    fun scan(directory: File, recursive: Boolean = true): List<GameFile> {
         val games = mutableListOf<GameFile>()
         Log.d("ArcScanner", "Scanning directory: ${directory.absolutePath}")
 
         if (directory.exists() && directory.isDirectory) {
             // Group files by parent directory to handle multi-disc/multi-track sets as units
             directory.walkTopDown()
+                .onFail { _, failure -> throw failure }
                 .onEnter { 
-                    !shouldSkipDirectory(it)
+                    (it == directory || recursive) && !shouldSkipDirectory(it)
                 }
                 .filter { file ->
                     isScannableFile(file)
@@ -121,7 +172,7 @@ object RomScanner {
                     }
                 }
 
-            findWHDLoadInstallDirectories(directory).forEach { installDirectory ->
+            (if (recursive) findWHDLoadInstallDirectories(directory) else listOf(directory).filter(::isWHDLoadInstallDirectory)).forEach { installDirectory ->
                 games.add(
                     GameFile(
                         name = installDirectory.name,

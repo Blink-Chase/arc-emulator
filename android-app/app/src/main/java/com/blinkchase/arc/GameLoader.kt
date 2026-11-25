@@ -8,6 +8,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.UUID
+import org.json.JSONObject
 
 object GameLoader {
     private const val TAG = "GameLoader"
@@ -15,13 +17,45 @@ object GameLoader {
     data class LoadResult(
         val success: Boolean,
         val errorMessage: String? = null,
-        val coreUsed: String? = null
+        val coreUsed: String? = null,
+        val dsPlaceholders: List<DsPlaceholderRecovery.Candidate> = emptyList()
     )
     
     /**
      * Safely loads a game with comprehensive error handling
      */
     suspend fun loadGame(
+        context: Context, mainActivity: MainActivity?, platform: Platform,
+        gamePath: String, preferredCorePath: String, storageDir: File
+    ): LoadResult = withContext(Dispatchers.IO) {
+        if (mainActivity == null) return@withContext LoadResult(false, "Emulator activity unavailable")
+        mainActivity.quitGame()
+        if (!mainActivity.nativeSessionStopped() || !mainActivity.audioSessionStopped()) return@withContext LoadResult(false,
+            "Previous core or audio worker is unresponsive. Close and reopen Arc before trying again.")
+        mainActivity.nativeConfigureDiagnostics(Diagnostics.begin(platform.name, File(preferredCorePath).name, mainActivity.activeGameName))
+        Diagnostics.gameSelected(mainActivity.activeGameName, gamePath)
+        Diagnostics.checkpoint("content_access_begin")
+        try {
+            val result = loadGameInternal(context, mainActivity, platform, gamePath, preferredCorePath, storageDir)
+            if (!result.success) {
+                mainActivity.nativeQuitGame()
+                Diagnostics.checkpoint("startup_failed", result.errorMessage.orEmpty())
+                Diagnostics.finish(if (mainActivity.nativeSessionStopped()) "Failed to start" else "Unresponsive (reopen Arc)")
+            }
+            result
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            mainActivity.nativeQuitGame()
+            Diagnostics.finish("Cancelled")
+            throw cancelled
+        } catch (failure: Exception) {
+            mainActivity.nativeQuitGame()
+            Diagnostics.record("Error", TAG, failure.javaClass.simpleName + ": " + failure.message)
+            Diagnostics.finish(if (mainActivity.nativeSessionStopped()) "Failed to start" else "Unresponsive (reopen Arc)")
+            LoadResult(false, "Unable to start game: ${failure.message}")
+        }
+    }
+
+    private suspend fun loadGameInternal(
         context: Context,
         mainActivity: MainActivity?,
         platform: Platform,
@@ -45,27 +79,56 @@ object GameLoader {
         
         // Step 2: Check if game file exists
         val gameUri = if (gamePath.startsWith("content://")) Uri.parse(gamePath) else null
-        val gameFile = try {
+        val rawGameFile = try {
             gameUri?.let { SafRomStorage.stageUri(context, it) } ?: File(gamePath)
         } catch (e: IOException) {
             Log.e(TAG, "Unable to stage game from SAF", e)
-            return@withContext LoadResult(false, "Unable to open game from external storage: ${e.message}")
+            return@withContext LoadResult(false, "ARCHIVE_OPEN_FAILED: Unable to open game from external storage: ${e.message}")
         }
-        if (!gameFile.isFile) {
-            return@withContext LoadResult(false, "Game file not found: $gamePath")
+        val isWhdLoadDir = platform == Platform.AMIGA && rawGameFile.isDirectory && rawGameFile.listFiles()?.any { it.isFile && it.extension.equals("slave", true) } == true
+        if (!rawGameFile.isFile && !isWhdLoadDir) {
+            return@withContext LoadResult(false, "ROM_SOURCE_UNAVAILABLE: Game file not found: $gamePath")
         }
-        Log.d(TAG, "Game file exists: ${gameFile.length()} bytes")
-        val contentPath = if (platform == Platform.C64 || platform == Platform.AMIGA) {
+        if (!isWhdLoadDir && (rawGameFile.length() == 0L || !rawGameFile.canRead())) return@withContext LoadResult(false, "ROM_SOURCE_UNAVAILABLE: Game file is empty or unreadable")
+
+        val isZip = !isWhdLoadDir && (rawGameFile.extension.equals("zip", true) || isZipArchive(rawGameFile))
+        val gameFile = if (isZip) {
             try {
-                val playlist = if (platform == Platform.C64) {
-                    C64DiskPlaylist.create(context.cacheDir, gameFile)
-                } else {
-                    AmigaDiskPlaylist.create(context.cacheDir, gameFile)
+                val stagingDir = File(context.cacheDir, "staged-roms")
+                val preferredExt = if (platform == Platform.DS) "nds" else ""
+                extractZipMember(rawGameFile, stagingDir, preferredExt)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to extract ZIP archive", e)
+                return@withContext LoadResult(false, "ARCHIVE_EXTRACTION_FAILED: The ZIP archive couldn't be opened or contains no supported game: ${e.message}")
+            }
+        } else {
+            rawGameFile
+        }
+
+        if (!gameFile.isFile && !isWhdLoadDir) {
+            return@withContext LoadResult(false, "ROM_VALIDATION_FAILED: The extracted game file is missing, empty, or unreadable")
+        }
+        if (platform == Platform.DS) {
+            DsContentValidation.inspect(gameFile)?.let { return@withContext LoadResult(false, it) }
+        }
+        Diagnostics.checkpoint("game_data_accessible_ok", "bytes=${if (isWhdLoadDir) rawGameFile.listFiles()?.sumOf { it.length() } ?: 0L else gameFile.length()}")
+        Log.d(TAG, "Game data accessible")
+        val contentPath = if (platform == Platform.C64 || platform == Platform.AMIGA) {
+            if (isWhdLoadDir) {
+                val slaveFile = rawGameFile.listFiles()?.firstOrNull { it.isFile && it.extension.equals("slave", true) }
+                slaveFile?.absolutePath ?: rawGameFile.absolutePath
+            } else {
+                try {
+                    val playlist = if (platform == Platform.C64) {
+                        C64DiskPlaylist.create(context.cacheDir, gameFile)
+                    } else {
+                        AmigaDiskPlaylist.create(context.cacheDir, gameFile)
+                    }
+                    playlist?.absolutePath ?: gameFile.absolutePath
+                } catch (e: IOException) {
+                    Log.e(TAG, "Unable to prepare $platform disk playlist", e)
+                    return@withContext LoadResult(false, "Unable to prepare $platform disk playlist: ${e.message}")
                 }
-                playlist?.absolutePath ?: gameFile.absolutePath
-            } catch (e: IOException) {
-                Log.e(TAG, "Unable to prepare $platform disk playlist", e)
-                return@withContext LoadResult(false, "Unable to prepare $platform disk playlist: ${e.message}")
             }
         } else {
             gameFile.absolutePath
@@ -188,7 +251,9 @@ object GameLoader {
                 }
             }
         } else {
-            Log.w(TAG, "libc++_shared.so not found")
+            val bundled = File(context.applicationInfo.nativeLibraryDir, "libc++_shared.so")
+            if (bundled.isFile) Log.d(TAG, "Using packaged C++ runtime; no optional cores-folder runtime installed")
+            else Log.d(TAG, "No separate C++ runtime file; dlopen reports any actual missing dependency")
         }
         
         // Step 7: Build cores list
@@ -220,7 +285,7 @@ object GameLoader {
             
             // Check architecture
             val archCheck = coreInfo.archCheck
-            if (archCheck.status == "MISMATCH") {
+            if (archCheck.status != "MATCH") {
                 Log.w(TAG, "Skipping ${coreInfo.name}: ${archCheck.message}")
                 lastError = "Architecture mismatch: ${archCheck.message}"
                 continue
@@ -244,7 +309,37 @@ object GameLoader {
             
             // Try loading the core
             try {
+                Diagnostics.coreSelected(File(coreInfo.path))
+                if (platform == Platform.DS) {
+                    val dsSystem = File(storageDir, "system")
+                    val dsStatusJson = JSONObject()
+                    BiosManager.BIOS_REGISTRY.filter { it.platform == Platform.DS }.forEach { req ->
+                        val result = BiosManager.inspect(req, File(dsSystem, req.relativePath))
+                        Diagnostics.record("Info", TAG, "DS ${req.fileName}: ${result.status}; ${result.detail}")
+                        dsStatusJson.put(req.fileName, JSONObject().put("status", result.status.name).put("detail", result.detail).put("zeroFilled", result.zeroFilled))
+                    }
+                    Diagnostics.recordDsMetadata(dsSystem.absolutePath, dsStatusJson)
+                    // Confirmed on the S23 FE: this legacy core crashes with
+                    // the old zero placeholders, but boots with them absent.
+                    // Missing optional files and unknown legitimate dumps pass.
+                    val coreName = coreInfo.name.lowercase()
+                    if (coreName.contains("melonds") && !coreName.contains("melondsds") && !coreName.contains("melonds_ds")) {
+                        val placeholders = DsPlaceholderRecovery.find(storageDir)
+                        if (placeholders.isNotEmpty()) return@withContext LoadResult(false,
+                            "BIOS_INVALID_PLACEHOLDERS: Zero-filled DS placeholders are installed: ${placeholders.joinToString { it.relativePath }}. " +
+                            "Legacy melonDS can crash when reading these files. Real external DS BIOS is optional; " +
+                            "back up these placeholders and retry with the core's built-in replacements, or import genuine dumps in BIOS Manager.",
+                            dsPlaceholders = placeholders)
+                    }
+                    val invalid = DsFirmwareValidation.inspect(dsSystem)
+                    if (invalid != null) Diagnostics.record("Warning", TAG, invalid)
+                }
+                Diagnostics.checkpoint("system_directory_ready_ok", "GET_SYSTEM_DIRECTORY=${File(storageDir, "system").absolutePath}")
+                Diagnostics.checkpoint("core_file_found_ok", coreInfo.name)
+                val saveDirectory = DsCoreStorage.gameSaveDirectory(File(storageDir, "saves"), coreInfo.path, gamePath).also { it.mkdirs() }
+                mainActivity.setSystemDirectories(File(storageDir, "system").absolutePath, saveDirectory.absolutePath)
                 val errorMsg = mainActivity.loadCore(coreInfo.path)
+                if (errorMsg == null) CoreManager.recordRuntimeIdentity(context, File(coreInfo.path))
                 
                 if (errorMsg == null) {
                     Log.d(TAG, "Core loaded successfully, attempting to load game...")
@@ -375,6 +470,8 @@ object GameLoader {
             }
         }
         
+        if (preferredCorePath.isNotEmpty()) return coresList
+
         // Add platform-specific cores
         MainActivity.AVAILABLE_CORES[platform]?.forEach { coreName ->
             val coreFile = getCoreFile(coreName)
@@ -525,35 +622,9 @@ object GameLoader {
                 File(pcsx2Dir, "inis").mkdirs()
             }
             Platform.DS -> {
-                // MelonDS needs bios7.bin, bios9.bin, firmware.bin in system/melonds or system/
-                val dsDir = File(systemDir, "melonds")
-                if (!dsDir.exists()) dsDir.mkdirs()
-
-                val bios7 = File(dsDir, "bios7.bin")
-                val bios9 = File(dsDir, "bios9.bin")
-                val firmware = File(dsDir, "firmware.bin")
-
-                val rootBios7 = File(systemDir, "bios7.bin")
-                val rootBios9 = File(systemDir, "bios9.bin")
-                val rootFirmware = File(systemDir, "firmware.bin")
-
-                try {
-                    if (!bios7.exists() || bios7.length() == 0L) {
-                        bios7.writeBytes(ByteArray(16384))
-                    }
-                    if (!bios9.exists() || bios9.length() == 0L) {
-                        bios9.writeBytes(ByteArray(4096))
-                    }
-                    if (!firmware.exists() || firmware.length() == 0L) {
-                        firmware.writeBytes(ByteArray(131072))
-                    }
-
-                    if (!rootBios7.exists()) bios7.copyTo(rootBios7, overwrite = true)
-                    if (!rootBios9.exists()) bios9.copyTo(rootBios9, overwrite = true)
-                    if (!rootFirmware.exists()) firmware.copyTo(rootFirmware, overwrite = true)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to create DS BIOS/firmware files", e)
-                }
+                // Missing optional DS BIOS is valid: let the core use its built-in
+                // replacements. Never manufacture zero-filled firmware/BIOS files.
+                Diagnostics.record("Info", TAG, "DS system directory ready; optional files checked before core startup")
             }
             else -> {}
         }
@@ -616,5 +687,54 @@ object GameLoader {
             else -> {}
         }
         return missing
+    }
+
+    private fun isZipArchive(file: File): Boolean {
+        if (!file.isFile || file.length() < 4) return false
+        return try {
+            file.inputStream().use { input ->
+                val header = ByteArray(4)
+                val read = input.read(header)
+                read == 4 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() && header[2] == 0x03.toByte() && header[3] == 0x04.toByte()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun extractZipMember(zipFile: File, targetDir: File, preferredExt: String = ""): File {
+        targetDir.mkdirs()
+        java.util.zip.ZipFile(zipFile).use { zip ->
+            val entries = zip.entries().asSequence().filter { !it.isDirectory && !it.name.startsWith("__MACOSX") && !it.name.startsWith(".") }.toList()
+            val entry = entries.firstOrNull {
+                val ext = it.name.substringAfterLast('.', "").lowercase()
+                if (preferredExt.isNotEmpty()) ext == preferredExt.lowercase() else RomScanner.isScannableName(it.name)
+            } ?: throw IOException("No supported ROM found inside ZIP archive")
+
+            if (entry.size > 512L * 1024 * 1024) {
+                throw IOException("Extracted file size exceeds 512 MiB decompression safety limit")
+            }
+
+            val canonicalDestinationDir = targetDir.canonicalFile
+            val destinationFile = File(canonicalDestinationDir, "${UUID.randomUUID()}-${File(entry.name).name}").canonicalFile
+            require(destinationFile.path.startsWith(canonicalDestinationDir.path + File.separator)) { "Zip Slip vulnerability detected" }
+
+            zip.getInputStream(entry).use { input ->
+                destinationFile.outputStream().buffered().use { output ->
+                    val buffer = ByteArray(32768)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        require(total <= 512L * 1024 * 1024) { "Decompression limit exceeded (512 MiB)" }
+                        output.write(buffer, 0, n)
+                    }
+                    output.flush()
+                }
+            }
+            check(destinationFile.isFile && destinationFile.length() > 0L) { "Extracted ROM file is empty or missing" }
+            return destinationFile
+        }
     }
 }

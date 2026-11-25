@@ -208,6 +208,7 @@ object Utils {
                 count = 1
                 firstTime = System.currentTimeMillis()
                 // Print the first instance immediately
+                Diagnostics.record(when(level) { Log.DEBUG -> "Debug"; Log.WARN -> "Warning"; Log.ERROR -> "Error"; else -> "Info" }, tag, msg)
                 Log.println(level, tag, msg)
             }
         }
@@ -368,9 +369,20 @@ internal fun detectConsolePlatform(
     val normalizedPath = path.replace('\\', '/')
     val isPs2 = Regex("(?i)(?:ps2|playstation[\\s_-]*2)").containsMatchIn("$name $path")
 
-    val isC64Directory = normalizedPath.split('/').any { it.contains(Regex("(?i)(^|[^a-z0-9])(c64|commodore\\s*64|commodore64)([^a-z0-9]|$)")) }
+    val nonGameExtensions = setOf("info", "txt", "nfo", "db", "ini", "jpg", "png")
+    val hasAmigaDir = normalizedPath.split('/').any { it.contains(Regex("(?i)(^|[^a-z0-9])(amiga|commodore)([^a-z0-9]|$)")) }
     val cleanNameForMatch = name.replace(Regex("[^a-z0-9]"), "")
-    if (isC64Directory || cleanNameForMatch.contains("bombfusion", true)) {
+    if ((hasAmigaDir && ext !in nonGameExtensions) || cleanNameForMatch.contains("afterburner88", true)) {
+        return Platform.AMIGA
+    }
+
+    val isGenesisDirectory = normalizedPath.split('/').any { it.contains(Regex("(?i)(^|[^a-z0-9])(genesis|megadrive|sega)([^a-z0-9]|$)")) }
+    if (isGenesisDirectory && ext !in nonGameExtensions) {
+        return Platform.GENESIS
+    }
+
+    val isC64Directory = normalizedPath.split('/').any { it.contains(Regex("(?i)(^|[^a-z0-9])(c64|commodore\\s*64|commodore64)([^a-z0-9]|$)")) }
+    if ((isC64Directory && ext !in nonGameExtensions) || cleanNameForMatch.contains("bombfusion", true)) {
         return Platform.C64
     }
 
