@@ -5,6 +5,10 @@ import android.util.Log
 import com.blinkchase.arc.db.GameDao
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -14,6 +18,24 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 object ScraperService {
+    private val requests = ArtworkRequestGate()
+    private val gameplay = MutableStateFlow(false)
+    private var gameplayOwners = 0
+    fun pauseForGameplay(): () -> Unit {
+        synchronized(gameplay) { gameplayOwners++; gameplay.value = true }
+        val released = java.util.concurrent.atomic.AtomicBoolean(false)
+        return {
+            if (released.compareAndSet(false, true)) synchronized(gameplay) {
+                gameplayOwners--; gameplay.value = gameplayOwners > 0
+            }
+        }
+    }
+    private suspend fun awaitArtworkWindow() {
+        currentCoroutineContext().ensureActive()
+        gameplay.first { !it }
+        currentCoroutineContext().ensureActive()
+    }
+
 
     private const val LIBRETRO_BASE_URL = "https://thumbnails.libretro.com"
     private const val SCREENSCRAPER_BASE_URL = "https://www.screenscraper.fr/api2/jeuInfos.php"
@@ -101,6 +123,8 @@ object ScraperService {
                         it.contains("color", ignoreCase = true)
                 }
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Log.w("ScraperService", "Unable to inspect WonderSwan archive ${game.path}: ${e.message}")
             false
@@ -294,7 +318,8 @@ object ScraperService {
         }.maxByOrNull { it.second }?.first
     }
 
-    private fun fetchArtworkCatalog(game: GameFile, type: String): List<String>? {
+    private suspend fun fetchArtworkCatalog(game: GameFile, type: String): List<String>? {
+        awaitArtworkWindow()
         val platformName = getLibretroPlatform(game) ?: return null
         val cacheKey = "$platformName/$type"
         artworkCatalogCache[cacheKey]?.let { return it }
@@ -317,6 +342,8 @@ object ScraperService {
                 .toList()
             artworkCatalogCache[cacheKey] = names
             names
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Log.w("ScraperService", "Unable to load artwork index for $platformName: ${e.message}")
             null
@@ -390,6 +417,18 @@ object ScraperService {
     private val SERIAL_REGEX = Regex("([A-Z]{3,4})[-_\\s.]?(\\d{3,5})", RegexOption.IGNORE_CASE)
 
     suspend fun scrapeGame(game: GameFile, gameDao: GameDao, apiKey: String? = null, force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        awaitArtworkWindow()
+        val latest = gameDao.getGameByPath(game.path) ?: game
+        if (!force && !latest.coverUrl.isNullOrBlank()) return@withContext true
+        val key = "${latest.platform}:${latest.path}"
+        if (!requests.acquire(key, force)) return@withContext false
+        var completed: Boolean? = null
+        try {
+            scrapeGameInternal(latest, gameDao, apiKey, force).also { completed = it }
+        } finally { requests.finish(key, completed) }
+    }
+
+    private suspend fun scrapeGameInternal(game: GameFile, gameDao: GameDao, apiKey: String?, force: Boolean): Boolean = withContext(Dispatchers.IO) {
         // QUICK EXIT: If artwork already exists and we aren't forcing, skip to save resources
         if (!force && !game.coverUrl.isNullOrBlank()) {
             return@withContext true
@@ -566,7 +605,6 @@ object ScraperService {
             for (nameVar in distinctNames) {
                 val libretroUrl = generateLibretroUrl(game, nameVar, type)
                 if (libretroUrl != null) {
-                    if (force || isMissing) Log.d("ScraperService", "Trying Libretro: $libretroUrl")
                     if (verifyUrl(libretroUrl)) {
                         Log.i("ScraperService", "MATCH FOUND (Libretro): $libretroUrl")
                         val updatedGame = game.copy(coverUrl = libretroUrl)
@@ -602,7 +640,8 @@ object ScraperService {
         false
     }
 
-    private fun verifyUrl(urlStr: String): Boolean {
+    private suspend fun verifyUrl(urlStr: String): Boolean {
+        awaitArtworkWindow()
         var connection: HttpURLConnection? = null
         return try {
             val url = URL(urlStr)
@@ -613,6 +652,8 @@ object ScraperService {
             connection.readTimeout = 8000
             val responseCode = connection.responseCode
             responseCode in 200..299
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             false
         } finally {
@@ -620,7 +661,8 @@ object ScraperService {
         }
     }
 
-    private fun fetchScreenScraperUrl(game: GameFile, apiKey: String?, serial: String? = null, log: Boolean = false): String? {
+    private suspend fun fetchScreenScraperUrl(game: GameFile, apiKey: String?, serial: String? = null, log: Boolean = false): String? {
+        awaitArtworkWindow()
         val devId = apiKey ?: "guest"
         val devPassword = if (devId == "guest") "guest" else "" 
         
@@ -658,13 +700,14 @@ object ScraperService {
             for (param in queryParams) {
                 for (sysParam in systemParameters) {
                     val urlStr = "$SCREENSCRAPER_BASE_URL?devid=$devId&devpassword=$devPassword&softname=ArcEmulator&output=json&$param$sysParam"
-                    if (log) Log.d("ScraperService", "Trying ScreenScraper API: $urlStr")
+                    awaitArtworkWindow() // no API credentials or candidate URLs in logs
                     val url = URL(urlStr)
                     val connection = url.openConnection() as HttpURLConnection
                     connection.requestMethod = "GET"
                     connection.connectTimeout = 8000
                     connection.readTimeout = 8000
 
+                    try {
                     if (connection.responseCode == 200) {
                         val text = connection.inputStream.bufferedReader().use { it.readText() }
                         val json = JSONObject(text)
@@ -696,7 +739,7 @@ object ScraperService {
                                     if (media.optString("type").equals(type, ignoreCase = true)) {
                                         val artUrl = media.optString("url")
                                         if (artUrl.isNotBlank()) {
-                                            if (log) Log.i("ScraperService", "Found Media URL via ScreenScraper: $artUrl")
+                                            if (log) Log.i("ScraperService", "ScreenScraper media matched")
                                             return artUrl
                                         }
                                     }
@@ -704,14 +747,17 @@ object ScraperService {
                             }
                         }
                     } else {
-                        if (log) Log.w("ScraperService", "ScreenScraper API returned code ${connection.responseCode} for $param$sysParam")
+                        if (log) Log.w("ScraperService", "ScreenScraper returned HTTP ${connection.responseCode}")
                         if (connection.responseCode == 403 || connection.responseCode == 429) {
                             return null
                         }
                     }
+                    } finally { connection.disconnect() }
                 }
             }
             null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             if (log) Log.w("ScraperService", "ScreenScraper lookup failed for ${game.name}: ${e.message}")
             null

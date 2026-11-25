@@ -14,3 +14,22 @@ build-tests/
 .externalNativeBuild
 .cxx
 local.properties
+
+# Python-generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local diagnostic evidence
+/diagnostic-review/local/
+/diagnostic-review/*-native-audit.json
+/diagnostic-review/*_NATIVE_AUDIT.json
+/diagnostic-review/*_APK_AUDIT.json
+/diagnostic-review/native-library-audit.json
+/diagnostic-review/device-*-audit.json
+# Generated build and verification reports
+/diagnostic-review/*_BUILD.json
+/diagnostic-review/*_TESTS.json
+/diagnostic-review/*verification-results.txt
+/diagnostic-review/build-recovery-evidence.txt
+/diagnostic-review/changed-files.txt

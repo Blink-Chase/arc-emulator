@@ -1,0 +1,23 @@
+[
+  {
+    "abi": "arm64-v8a",
+    "size": 6098584,
+    "sha256": "9915df9386e7dec21ef1a9584e56d1fb1386ff60e5cc3b5ea411b5926a02d8a0",
+    "build_id": "509efe113955dd6eaf96cd6f83f51c833840fd6a",
+    "url": "https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/melondsds_libretro_android.so.zip"
+  },
+  {
+    "abi": "armeabi-v7a",
+    "size": 4086140,
+    "sha256": "d53ede1cbda7a9b6a10ccef820d40bc0c2c71d0721e6dbec737e84c7914c6577",
+    "build_id": "7c9fa95d4eb930e7599949d07e0e4ee60dbdda02",
+    "url": "https://buildbot.libretro.com/nightly/android/latest/armeabi-v7a/melondsds_libretro_android.so.zip"
+  },
+  {
+    "abi": "x86_64",
+    "size": 6324592,
+    "sha256": "bcac4ee630ff57a271987c4f20ee6d2b565813e58a69d140c28dd7487e6cf97a",
+    "build_id": "db1bed5d117bb633e87856b83d96fdad21585425",
+    "url": "https://buildbot.libretro.com/nightly/android/latest/x86_64/melondsds_libretro_android.so.zip"
+  }
+]

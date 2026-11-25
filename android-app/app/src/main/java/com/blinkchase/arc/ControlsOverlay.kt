@@ -1367,9 +1367,11 @@ fun GameButton(
                     onInteraction()
                     if (buttonId == MainActivity.BTN_SCREEN_SWAP) {
                         val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-                        val currentLayout = prefs.getString("melonds_screen_layout", "Top/Bottom") ?: "Top/Bottom"
+                        val layoutKey = DsCoreStorage.layoutKey(context.findMainActivity()?.activeGameCorePath.orEmpty())
+                        val currentLayout = prefs.getString(layoutKey, "Top/Bottom") ?: "Top/Bottom"
                         val newLayout = if (currentLayout == "Top/Bottom") "Bottom/Top" else "Top/Bottom"
-                        prefs.edit().putString("melonds_screen_layout", newLayout).putString("desmume_screens_layout", newLayout).apply()
+                        prefs.edit().putString(layoutKey, newLayout).apply()
+                        if (layoutKey == "melonds_screen_layout") prefs.edit().putString("desmume_screens_layout", newLayout).apply()
                         context.findMainActivity()?.nativeSetDsScreenLayout(newLayout)
                         Log.i("ControlsOverlay", "DS Screen Layout swapped to: $newLayout")
                     } else {

@@ -39,6 +39,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import com.blinkchase.arc.db.GameDatabase
+import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -124,7 +125,7 @@ class MainActivity : ComponentActivity() {
             Platform.PS1 to listOf("swanstation_libretro_android", "pcsx_rearmed_libretro_android", "pcsx_rearmed", "swanstation"),
             Platform.GAMECUBE to listOf("dolphin_libretro_android", "dolphin"),
             Platform.WII to listOf("dolphin_libretro_android", "dolphin"),
-            Platform.DS to listOf("desmume_libretro_android", "melonds_libretro_android"),
+            Platform.DS to listOf("desmume_libretro_android", "melonds_libretro_android", "melondsds_libretro_android"),
             Platform.PS2 to listOf("pcsx2_libretro_android"),
             Platform.SATURN to listOf("yabause_libretro_android", "beetle_saturn_libretro_android"),
             Platform.AMIGA to listOf("puae_libretro_android"),
@@ -135,13 +136,17 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private var audioTrack: android.media.AudioTrack? = null
+    @Volatile private var audioTrack: android.media.AudioTrack? = null
     private val audioLock = Any()
+    private val audioLifecycleLock = Any()
+    private var audioWorkerStop = java.util.concurrent.atomic.AtomicBoolean(true)
+    private val audioEmptyPolls = AtomicLong(0)
+    private val audioMaxWriteNs = AtomicLong(0)
     var targetSampleRate = 44100
     val samplesWritten = AtomicLong(0)
 
     // Advanced audio tracking for underrun detection
-    private var audioErrorCount = 0
+    @Volatile private var audioErrorCount = 0
     private var lastAudioLogTime = 0L
     private var audioSamplesTotal = 0L
     private var audioUnderruns = 0
@@ -171,6 +176,10 @@ class MainActivity : ComponentActivity() {
     @Volatile private var isAudioRunning = false
     private var audioThread: Thread? = null
 
+    external fun nativeSetAudioDiagnostics(enabled: Boolean)
+    external fun nativeAudioDiagnostics(): LongArray
+    external fun nativeConfigureDiagnostics(path: String)
+    external fun nativeSessionStopped(): Boolean
     external fun loadCore(corePath: String): String?
     external fun nativeLoadGame(romPath: String): Boolean
     external fun nativePauseGame()
@@ -219,6 +228,7 @@ class MainActivity : ComponentActivity() {
         synchronized(surfaceLock) {
             isSurfaceActive = surface != null
             if (surface != null && width > 0 && height > 0) {
+                Diagnostics.record("Info", "Surface", "bind ${width}x${height} orientation=${resources.configuration.orientation}")
                 Utils.Logger.i("ArcNative", "Binding surface: $surface Size: ${width}x${height}")
                 nativeOnSurfaceCreated(surface)
                 nativeOnSurfaceChanged(surface, width, height)
@@ -227,6 +237,7 @@ class MainActivity : ComponentActivity() {
                 }
             } else if (surface == null) {
                 Utils.Logger.i("ArcNative", "Unbinding surface (Force Release)")
+                Diagnostics.record("Info", "Surface", "destroyed")
                 nativeOnSurfaceDestroyed()
                 if (isEngineReady) {
                     updateNativeActivity()
@@ -247,9 +258,12 @@ class MainActivity : ComponentActivity() {
         resetAudio()
         if (activeGamePlatform == Platform.DS) {
             val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            val dsLayout = prefs.getString("melonds_screen_layout", "Top/Bottom") ?: "Top/Bottom"
+            val dsLayout = prefs.getString(DsCoreStorage.layoutKey(activeGameCorePath), "Top/Bottom") ?: "Top/Bottom"
             nativeSetDsScreenLayout(dsLayout)
         }
+        audioEmptyPolls.set(0)
+        audioMaxWriteNs.set(0)
+        audioErrorCount = 0
         val success = nativeLoadGame(romPath)
         if (success) {
             isEngineReady = true
@@ -266,75 +280,107 @@ class MainActivity : ComponentActivity() {
     }
 
     // Start a dedicated thread for audio to prevent UI stuttering affecting sound
-    private fun startAudioThread() {
-        if (isAudioRunning) return
+    private fun startAudioThread() = synchronized(audioLifecycleLock) {
+        if (audioThread?.isAlive == true) return@synchronized
+        val track = audioTrack ?: return@synchronized
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        audioWorkerStop = stop
         isAudioRunning = true
-
-        audioThread = Thread {
+        audioThread = Thread({
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
             val buffer = ShortArray(4096)
-            var lastLogTime = System.currentTimeMillis()
-            var totalSamplesRead = 0L
-            while (isAudioRunning) {
-                val samplesRead = getAudioSamples(buffer, buffer.size)
-                if (samplesRead > 0) {
-                    // OPTIMIZATION: Access audioTrack directly without locking to prevent UI stutter from affecting audio
-                    val track = audioTrack
-                    if (track != null && track.playState == android.media.AudioTrack.PLAYSTATE_PLAYING) {
-                        try {
-                            var offset = 0
-                            while (offset < samplesRead && isAudioRunning) {
-                                val written = track.write(buffer, offset, samplesRead - offset)
-                                if (written <= 0) {
-                                    audioErrorCount++
-                                    break
-                                }
-                                offset += written
-                                samplesWritten.addAndGet(written.toLong())
-                                totalSamplesRead += written
-                            }
-                        } catch (e: Exception) {
-                            audioErrorCount++
+            try {
+                while (!stop.get()) {
+                    val count = getAudioSamples(buffer, buffer.size)
+                    if (count == 0) {
+                        if (AudioDiagnostics.enabled.value) audioEmptyPolls.incrementAndGet()
+                        Thread.sleep(1)
+                        continue
+                    }
+                    var offset = 0
+                    while (offset < count && !stop.get()) {
+                        val measure = AudioDiagnostics.enabled.value
+                        val started = if (measure) System.nanoTime() else 0L
+                        val written = track.write(buffer, offset, count - offset, android.media.AudioTrack.WRITE_BLOCKING)
+                        if (measure) {
+                            val duration = System.nanoTime() - started
+                            audioMaxWriteNs.accumulateAndGet(duration) { old, value -> maxOf(old, value) }
                         }
-                    }
-                } else {
-                    // If buffer is empty, sleep briefly to save CPU
-                    try { Thread.sleep(1) } catch (e: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        break
+                        if (written <= 0) {
+                            if (!stop.get()) audioErrorCount++
+                            break
+                        }
+                        offset += written
+                        samplesWritten.addAndGet(written.toLong())
                     }
                 }
-
-                // DEBUG: Log audio stats every 2 seconds
-                val now = System.currentTimeMillis()
-                if (now - lastLogTime > 2000) {
-                    Utils.Logger.d("ArcAudio", "Audio Thread Alive. Samples processed in last 2s: $totalSamplesRead. Errors: $audioErrorCount")
-                    totalSamplesRead = 0
-                    lastLogTime = now
-                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: Exception) {
+                if (!stop.get()) audioErrorCount++
+            } finally {
+                // The worker only owns its captured track and cancellation token.
+                // It can never resume against a later worker's track after a timeout.
+                if (audioWorkerStop === stop) isAudioRunning = false
             }
-        }
-        audioThread?.priority = Thread.MAX_PRIORITY
-        audioThread?.start()
+        }, "ArcAudio").also { it.start() }
     }
 
-    fun resetAudio() {
+    private fun stopAudioThread(): Boolean = synchronized(audioLifecycleLock) {
+        audioWorkerStop.set(true)
         isAudioRunning = false
-        val thread = audioThread
-        audioThread = null
-        try { thread?.join(500) } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
+        // AudioTrack.pause interrupts a blocking write; joining before pausing
+        // could time out and let an old consumer survive a resume/reset.
+        synchronized(audioLock) { runCatching { audioTrack?.pause() } }
+        val worker = audioThread
+        try { worker?.join(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        if (worker?.isAlive == true) {
+            Diagnostics.record("Warning", "Audio", "Audio worker did not stop; refusing a second consumer")
+            false
+        } else {
+            audioThread = null
+            true
         }
+    }
+
+    fun resetAudio() = synchronized(audioLifecycleLock) {
+        if (!stopAudioThread()) return@synchronized
         synchronized(audioLock) {
-            try {
-                audioTrack?.release()
-                Log.d("Arc", "AUDIO: Track released")
-            } catch (e: Exception) {}
+            runCatching { audioTrack?.release() }
+            audioTrack = null
         }
-        audioTrack = null
         wasPlaying = false
         lastPositionFrames = 0
+    }
 
+    fun audioSessionStopped(): Boolean = synchronized(audioLifecycleLock) { audioThread?.isAlive != true }
+
+    fun setAudioDiagnostics(enabled: Boolean) {
+        AudioDiagnostics.enabledState.value = enabled
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean(AudioDiagnostics.PREFERENCE, enabled).apply()
+        nativeSetAudioDiagnostics(enabled)
+    }
+
+    private fun startAudioDiagnosticsSampler() {
+        setAudioDiagnostics(getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(AudioDiagnostics.PREFERENCE, false))
+        lifecycleScope.launch {
+            while (true) {
+                delay(5000)
+                if (!AudioDiagnostics.enabled.value || !isEngineReady || !isAudioRunning) continue
+                val native = nativeAudioDiagnostics()
+                val underruns = synchronized(audioLock) { runCatching { audioTrack?.underrunCount }.getOrNull() }
+                val occupancy = getAudioBufferOccupancy()
+                val target = getGameFrameRate()
+                val speed = if (target > 0) getNativeFps() * 100.0 / target else 0.0
+                val message = "rateHz=$targetSampleRate trackUnderruns=${underruns ?: -1} " +
+                    "ringSamples=$occupancy ringOverflowBatches=${native[0]} droppedStereoFrames=${native[1]} " +
+                    "maxBatchCallbackGapUs=${native[2]} maxRetroRunUs=${native[3]} producedStereoFrames=${native[4]} " +
+                    "emptyPolls=${audioEmptyPolls.get()} maxBlockingWriteUs=${audioMaxWriteNs.get() / 1000} " +
+                    "writeErrors=$audioErrorCount emulationPercent=${speed.toInt()}"
+                AudioDiagnostics.summaryState.value = message
+                Diagnostics.record("Info", "AudioMetrics", message)
+            }
+        }
     }
 
     private fun loadStateAndResetAudio(path: String): Boolean {
@@ -351,25 +397,14 @@ class MainActivity : ComponentActivity() {
         return success
     }
 
-    fun pauseGame() {
-        Log.d("Arc", "Requesting Game Pause...")
-        isAudioRunning = false
-        val thread = audioThread
-        audioThread = null
-        try { thread?.join(500) } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-
-        synchronized(audioLock) {
-            try { audioTrack?.pause() } catch (e: Exception) {}
-        }
+    fun pauseGame() = synchronized(audioLifecycleLock) {
+        nativePauseGame()
+        stopAudioThread()
         wasPlaying = false
         inputManager.clearAll()
-        
-        nativePauseGame()
     }
 
-    fun resumeGame() {
+    fun resumeGame() = synchronized(audioLifecycleLock) {
         inputManager.clearAll() // Sanitize inputs on resume
         
         // Force a native activity nudge to ensure surface is bound
@@ -377,6 +412,7 @@ class MainActivity : ComponentActivity() {
             updateNativeActivity()
         }
         
+        nativeSetAudioDiagnostics(AudioDiagnostics.enabled.value)
         nativeResumeGame()
 
         // Initialize audio track if needed
@@ -419,24 +455,22 @@ class MainActivity : ComponentActivity() {
         }
         wasPlaying = false
         nativeQuitGame();
+        Diagnostics.finish(if (nativeSessionStopped()) "Completed" else "Unresponsive (reopen Arc)")
+        if (nativeSessionStopped()) nativeConfigureDiagnostics(Diagnostics.currentLogPath())
         resetAudio()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+        // Never restore a game route across process death. Same-process Activity
+        // recreation can retain its navigation; process recovery uses normal startup.
+        super.onCreate(savedInstanceState?.takeIf {
+            RecoveryPolicy.canRestoreActivity(it.getString("arc_saved_process"), Diagnostics.processIdentity())
+        })
+        nativeConfigureDiagnostics(Diagnostics.currentLogPath())
+        Diagnostics.checkpoint("frontend_library_loaded_ok")
+        startAudioDiagnosticsSampler()
         nativeSetVulkanRequested(getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_PS2_VULKAN, true))
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                intent.data = "package:$packageName".toUri()
-                startActivity(intent)
-            }
-        } else {
-            val hasPermission = ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-            if (!hasPermission) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE, Manifest.permission.READ_EXTERNAL_STORAGE), PERMISSION_REQUEST_CODE)
-            }
-        }
+        // Storage access is requested explicitly by the ROM folder browser.
 
         // Initialize system paths immediately
         val storageDir = try {
@@ -455,23 +489,7 @@ class MainActivity : ComponentActivity() {
         nativeSetVulkanRequested(getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_PS2_VULKAN, true))
         LogManager.startObserving(this)
         
-        // Setup Global Crash Recovery
-        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            LogManager.saveCrashLog(this, throwable)
-            val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            
-            // Get last few lines for the UI snippet
-            val logs = LogManager.getBufferedLogs().takeLast(10).joinToString("\n") { it.toString() }
-            
-            prefs.edit {
-                putBoolean(KEY_CRASH_PENDING, true)
-                putString(KEY_LAST_CRASH_SNIPPET, logs)
-            }
-            
-            defaultHandler?.uncaughtException(thread, throwable)
-        }
-
+        // The Application installs one process-wide handler before native loading.
         updateNativeActivity()
         setContent {
             var themeMode by remember { mutableStateOf(0) }
@@ -499,9 +517,15 @@ class MainActivity : ComponentActivity() {
             ArcEmuTheme(darkTheme = isDarkTheme) {
                 Surface(modifier = Modifier.fillMaxSize()) { 
                     ArcApp(storageDir, savesDir, showExtensions) 
+                    CrashRecoveryHost()
                 }
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("arc_saved_process", Diagnostics.processIdentity())
+        super.onSaveInstanceState(outState)
     }
 
     override fun onPause() {
@@ -714,64 +738,25 @@ class MainActivity : ComponentActivity() {
         var scanSignal by remember { mutableIntStateOf(0) }
 
         fun performScan() {
+            if (isScanning) return
             isScanning = true
             scope.launch(Dispatchers.IO) {
                 Log.d("Arc", "SCAN: Starting ROM scan...")
                 
-                // 1. Passive Cleanup: Prune missing, duplicate, or blocked files from database
-                Log.d("Arc", "SCAN: Validating existing library entries...")
-                val trackRegex = Regex("(Track|Part|Data|Audio|Disc|Disk|Side)\\s*([2-9]|0[2-9]|\\d{2,})", RegexOption.IGNORE_CASE)
-                val blockedKeywords = listOf("replit", "license", "readme", "install", "debug", ".nomedia", "changelog", "credits", "config", "cache")
-                
-                gameList.forEach { game ->
-                    if (!game.path.startsWith("content://")) {
-                        val file = File(game.path)
-                        val name = file.name
-                        
-                        // Check if the file actually exists and isn't a junk file
-                        val exists = file.exists()
-                        val isWHDLoadInstall = game.platform == Platform.AMIGA &&
-                            RomScanner.isWHDLoadInstallDirectory(file)
-                        val isJunk = (!RomScanner.isScannableFile(file) && !isWHDLoadInstall) ||
-                            blockedKeywords.any { name.contains(it, true) } ||
-                            name.contains(trackRegex)
-                        val isBinWithoutCue = file.extension.lowercase() == "bin" && File(file.parentFile, "${file.nameWithoutExtension}.cue").exists()
-                        
-                        if (!exists || isJunk || isBinWithoutCue) {
-                            Log.d("Arc", "SCAN: Pruning invalid/duplicate/blocked game: ${game.name} (exists=$exists, junk=$isJunk)")
-                            gameDao.deleteGame(game)
-                        }
-                    }
-                }
-
-                val mode = prefs.getInt(KEY_SCAN_MODE, 0)
-                val pathsToScan: List<String> = if (mode == 1) {
-                    try {
-                        val allPrefs = prefs.all
-                        val value = allPrefs[KEY_CUSTOM_PATHS]
-                        if (value is Set<*>) {
-                            @Suppress("UNCHECKED_CAST")
-                            (value as Set<String>).toList()
-                        } else {
-                            Log.w("Arc", "Custom paths not a set, skipping. Type: ${value?.javaClass?.name}")
-                            emptyList()
-                        }
-                    } catch (e: Exception) {
-                        Log.e("Arc", "Failed to read custom paths", e)
-                        emptyList()
-                    }
-                } else {
-                    listOf(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS).absolutePath)
-                }
+                // A rescan must not delete entries when a provider, volume or permission is unavailable.
+                val pathsToScan = RomDirectories.configured(prefs)
+                val recursive = prefs.getBoolean(RomDirectories.RECURSIVE, true)
                 Log.d("Arc", "SCAN: Scanning ${pathsToScan.size} paths")
                 val allGames = mutableListOf<GameFile>()
                 pathsToScan.forEach { path ->
                     if (path.startsWith("content://")) {
                         try {
-                            val found = SafRomStorage.scanTree(this@MainActivity, path.toUri())
+                            val found = SafRomStorage.scanTree(this@MainActivity, path.toUri(), recursive)
                             Log.d("Arc", "SCAN: Found ${found.size} games in SAF tree")
                             allGames.addAll(found)
+                            RomDirectories.recordScan(prefs, path, found.size, null)
                         } catch (e: Exception) {
+                            RomDirectories.recordScan(prefs, path, null, "Folder unavailable: ${e.message}")
                             Log.e("Arc", "SCAN: Unable to read selected SAF tree", e)
                             runOnUiThread {
                                 Toast.makeText(
@@ -782,75 +767,69 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     } else {
-                        val directory = File(path)
-                        Log.d("Arc", "SCAN: Checking directory: ${directory.absolutePath}")
-                        if (directory.exists() && directory.isDirectory) {
-                            val found = RomScanner.scan(directory)
-                            Log.d("Arc", "SCAN: Found ${found.size} games in ${directory.name}")
+                        try {
+                            val directory = RomDirectories.validateDirect(path)
+                            val found = RomScanner.scan(directory, recursive)
                             allGames.addAll(found)
-                        } else {
-                            Log.w("Arc", "SCAN: Directory does not exist: ${directory.absolutePath}")
+                            RomDirectories.recordScan(prefs, path, found.size, null)
+                        } catch (e: Exception) {
+                            RomDirectories.recordScan(prefs, path, null, e.message ?: "Folder inaccessible")
                         }
                     }
                 }
                 Log.d("Arc", "SCAN: Total games found: ${allGames.size}")
                 val deduplicatedGames = RomScanner.deduplicate(allGames)
-                val existingGames = gameDao.getAllGamesSnapshot()
 
-                // A scan is authoritative for file name and platform. IGNORE inserts
-                // would leave stale PS1/PS2 assignments in Room after detection changes.
-                deduplicatedGames.forEach { scannedGame ->
-                    val existingGame = gameDao.getGameByPath(scannedGame.path)
-                    if (existingGame == null) {
-                        val duplicate = existingGames.firstOrNull { storedGame ->
-                            !storedGame.path.startsWith("content://") &&
-                                storedGame.path != scannedGame.path &&
-                                File(storedGame.path).exists() &&
-                                RomScanner.duplicateKey(
-                                    storedGame.name,
-                                    detectConsolePlatform(File(storedGame.path)).takeIf { it != Platform.UNKNOWN }
-                                        ?: storedGame.platform
-                                ) ==
-                                    RomScanner.duplicateKey(scannedGame.name, scannedGame.platform)
-                        }
-                        if (duplicate != null) {
-                            gameDao.updateGame(duplicate.copy(
-                                name = scannedGame.name,
-                                path = scannedGame.path,
-                                platform = scannedGame.platform
-                            ))
+                database.withTransaction {
+                    val currentExisting = gameDao.getAllGamesSnapshot()
+
+                    val seenCanonicalPaths = mutableMapOf<String, GameFile>()
+                    currentExisting.forEach { existing ->
+                        val canonical = RomScanner.resolveToCanonicalPathStatic(existing.path) ?: existing.path
+                        val existingBest = seenCanonicalPaths[canonical]
+                        if (existingBest == null) {
+                            seenCanonicalPaths[canonical] = existing
                         } else {
-                            gameDao.insertGames(listOf(scannedGame))
+                            val keep = if (existing.isFavorite && !existingBest.isFavorite) existing else existingBest
+                            val drop = if (keep.id == existing.id) existingBest else existing
+                            gameDao.deleteGame(drop)
+                            seenCanonicalPaths[canonical] = keep
                         }
-                    } else if (existingGame.name != scannedGame.name || existingGame.platform != scannedGame.platform) {
-                        gameDao.updateGame(existingGame.copy(
-                            name = scannedGame.name,
-                            platform = scannedGame.platform
-                        ))
+                    }
+
+                    val refreshedExisting = gameDao.getAllGamesSnapshot()
+
+                    deduplicatedGames.forEach { scannedGame ->
+                        val sameFileMatches = refreshedExisting.filter { RomScanner.areSameFile(it.path, scannedGame.path) }
+
+                        if (sameFileMatches.isNotEmpty()) {
+                            val best = sameFileMatches.minWithOrNull(Comparator { a, b ->
+                                val aScore = (if (a.isFavorite) 2 else 0) + (if (!a.coverUrl.isNullOrBlank()) 1 else 0)
+                                val bScore = (if (b.isFavorite) 2 else 0) + (if (!b.coverUrl.isNullOrBlank()) 1 else 0)
+                                if (aScore != bScore) bScore.compareTo(aScore) else a.id.compareTo(b.id)
+                            }) ?: sameFileMatches.first()
+
+                            // Delete redundant matching rows FIRST to prevent UNIQUE constraint failures on games.path
+                            sameFileMatches.filter { it.id != best.id }.forEach { redundant ->
+                                gameDao.deleteGame(redundant)
+                            }
+
+                            // Then update the best record to the new scanned path
+                            val updated = best.copy(
+                                path = scannedGame.path,
+                                name = scannedGame.name,
+                                platform = scannedGame.platform
+                            )
+                            gameDao.updateGame(updated)
+                        } else {
+                            val exactMatch = gameDao.getGameByPath(scannedGame.path)
+                            if (exactMatch == null) {
+                                gameDao.insertGames(listOf(scannedGame))
+                            }
+                        }
                     }
                 }
 
-                val canonicalPaths = deduplicatedGames.associate {
-                    RomScanner.duplicateKey(it.name, it.platform) to it.path
-                }
-                gameDao.getAllGamesSnapshot().forEach { storedGame ->
-                    val storedPlatform = if (storedGame.path.startsWith("content://")) {
-                        storedGame.platform
-                    } else {
-                        detectConsolePlatform(File(storedGame.path)).takeIf { it != Platform.UNKNOWN }
-                            ?: storedGame.platform
-                    }
-                    val canonicalPath = canonicalPaths[RomScanner.duplicateKey(storedGame.name, storedPlatform)]
-                    if (canonicalPath != null &&
-                        canonicalPath != storedGame.path &&
-                        !storedGame.path.startsWith("content://") &&
-                        File(storedGame.path).exists()
-                    ) {
-                        Log.d("Arc", "SCAN: Pruning duplicate game entry: ${storedGame.name}")
-                        gameDao.deleteGame(storedGame)
-                    }
-                }
-                
                 val totalGamesInLibrary = gameDao.getGameCount()
 
                 withContext(Dispatchers.Main) {
@@ -1098,6 +1077,10 @@ class MainActivity : ComponentActivity() {
                 return
             }
 
+            if (DsCoreStorage.isModern(finalCorePath)) {
+                currentRetroType = 1 // melonDS DS advertises a joypad and polls pointer separately.
+                setControllerType(0, 1)
+            }
             activeGameCorePath = finalCorePath
             buttonProps = loadLayout(game.name)
         }
@@ -1230,8 +1213,9 @@ class MainActivity : ComponentActivity() {
                                         // Keep scraping as long as there are unscraped games
                                         // This handles games being added by the scanner in real-time
                                         var hasUnscraped = true
+                                        val attempted = mutableSetOf<String>()
                                         while(hasUnscraped) {
-                                            val toScrape = gameList.filter { it.coverUrl == null }
+                                            val toScrape = gameList.filter { it.coverUrl.isNullOrBlank() && it.path !in attempted }
                                             if (toScrape.isEmpty()) {
                                                 if (!isScanning) {
                                                     hasUnscraped = false // Truly done
@@ -1240,7 +1224,9 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             } else {
                                                 toScrape.forEach { game ->
-                                                    ScraperService.scrapeGame(game, gameDao)
+                                                    attempted.add(game.path)
+                                                    ScraperService.scrapeGame(game, gameDao, prefs.getString(KEY_SCREENSCRAPER_KEY, null))
+                                                    delay(2000)
                                                 }
                                             }
                                         }
@@ -1412,8 +1398,8 @@ class MainActivity : ComponentActivity() {
                             val gameSafeName = remember(activeGameName) {
                                 activeGameName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
                             }
-                            val gameSaveDir = remember(gameSafeName) {
-                                File(savesDir, gameSafeName).also { it.mkdirs() }
+                            val gameSaveDir = remember(gameSafeName, activeGameCorePath) {
+                                DsCoreStorage.stateDirectory(savesDir, gameSafeName, activeGameCorePath).also { it.mkdirs() }
                             }
                             GameScreen(
                                 gameName = activeGameName,
@@ -1458,6 +1444,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onFastForward = { setFastForward(it) },
                                 onControllerMapping = { navController.navigate(Screen.CONTROLLER_MAPPING.name) },
+                                onGoToBios = { navController.navigate(Screen.BIOS.name) },
                                 onQuit = {
                                     quitGame()
                                     uiActivePath = ""

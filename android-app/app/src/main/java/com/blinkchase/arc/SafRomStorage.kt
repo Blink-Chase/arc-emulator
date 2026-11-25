@@ -9,6 +9,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 
 object SafRomStorage {
@@ -29,7 +30,7 @@ object SafRomStorage {
         )
     }
 
-    fun scanTree(context: Context, treeUri: Uri): List<GameFile> {
+    fun scanTree(context: Context, treeUri: Uri, recursive: Boolean = true): List<GameFile> {
         val resolver = context.contentResolver
         val rootId = DocumentsContract.getTreeDocumentId(treeUri)
         val queue = ArrayDeque<Pair<String, String>>()
@@ -66,7 +67,7 @@ object SafRomStorage {
                     val relativePath = if (relativeParent.isEmpty()) name else "$relativeParent/$name"
 
                     if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
-                        if (!RomScanner.shouldSkipDirectory(File(name))) {
+                        if (recursive && !RomScanner.shouldSkipDirectory(File(name))) {
                             queue.add(documentId to relativePath)
                         }
                         continue
@@ -115,16 +116,44 @@ object SafRomStorage {
             }
     }
 
+    fun validateZipIntegrity(file: File): Boolean {
+        if (!file.isFile || file.length() < 22) return false
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val len = raf.length()
+                val scanLimit = minOf(len, 65536L + 22L)
+                raf.seek(len - scanLimit)
+                val buffer = ByteArray(scanLimit.toInt())
+                raf.readFully(buffer)
+                var found = false
+                for (i in 0..buffer.size - 22) {
+                    if (buffer[i] == 0x50.toByte() &&
+                        buffer[i+1] == 0x4B.toByte() &&
+                        buffer[i+2] == 0x05.toByte() &&
+                        buffer[i+3] == 0x06.toByte()) {
+                        found = true
+                        break
+                    }
+                }
+                found
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     @Throws(IOException::class)
     fun stageUri(context: Context, uri: Uri): File {
         val sourceMetadata = queryMetadata(context, uri)
         val canReuseCacheEntry = sourceMetadata.size != null && sourceMetadata.lastModified != null
         val cacheKeyInput = "${uri}|${sourceMetadata.size}|${sourceMetadata.lastModified}"
         val cacheKey = sha256(cacheKeyInput)
-        val extension = Utils.getFileName(context, uri)
-            ?.substringAfterLast('.', "")
-            ?.lowercase()
-            ?.takeIf { it.matches(Regex("[a-z0-9]{1,10}")) }
+        val fileName = Utils.getFileName(context, uri).orEmpty()
+        val isZipName = fileName.endsWith(".zip", true)
+        val extension = fileName
+            .substringAfterLast('.', "")
+            .lowercase()
+            .takeIf { it.matches(Regex("[a-z0-9]{1,10}")) }
             .orEmpty()
         val stagingDirectory = File(context.cacheDir, "saf-roms")
         if (!stagingDirectory.exists() && !stagingDirectory.mkdirs()) {
@@ -133,9 +162,16 @@ object SafRomStorage {
 
         val suffix = if (extension.isEmpty()) "" else ".$extension"
         val target = File(stagingDirectory, "$cacheKey$suffix")
+        
         if (canReuseCacheEntry && target.isFile && target.length() == sourceMetadata.size) {
-            return target
+            if (!isZipName || validateZipIntegrity(target)) {
+                return target
+            } else {
+                Log.w(TAG, "Cached staged ZIP failed EOCD integrity check; restaging: ${target.absolutePath}")
+                target.delete()
+            }
         }
+        
         if (sourceMetadata.size != null && sourceMetadata.size > 0L &&
             StatFs(stagingDirectory.absolutePath).availableBytes < sourceMetadata.size
         ) {
@@ -147,10 +183,15 @@ object SafRomStorage {
             val input = context.contentResolver.openInputStream(uri)
                 ?: throw IOException("The selected storage provider could not open this game.")
             input.use { source ->
-                temporary.outputStream().buffered().use { destination -> source.copyTo(destination) }
+                temporary.outputStream().buffered().use { destination ->
+                    source.copyTo(destination)
+                }
             }
             if (sourceMetadata.size != null && sourceMetadata.size >= 0L && temporary.length() != sourceMetadata.size) {
-                throw IOException("The game changed or was truncated while being copied from external storage.")
+                throw IOException("The game changed or was truncated while being copied from external storage (expected=${sourceMetadata.size}, actual=${temporary.length()}).")
+            }
+            if (isZipName && !validateZipIntegrity(temporary)) {
+                throw IOException("The downloaded ZIP archive is incomplete, corrupted, or missing its end-of-central-directory record.")
             }
             if (target.exists() && !target.delete()) {
                 throw IOException("Unable to replace the previous staged copy.")
@@ -162,7 +203,7 @@ object SafRomStorage {
         } catch (e: Exception) {
             temporary.delete()
             if (e is IOException) throw e
-            throw IOException("Unable to copy the game from the selected storage location.", e)
+            throw IOException("Unable to copy the game from the selected storage location: ${e.message}", e)
         }
     }
 

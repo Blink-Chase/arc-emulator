@@ -6,6 +6,9 @@ import android.os.Environment
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +33,17 @@ object CoreManager {
     // `dolphin-emu/Sys/`, so it extracts straight into <storageDir>/system.
     private const val DOLPHIN_SYSTEM_URL = "https://buildbot.libretro.com/assets/system/Dolphin.zip"
 
+    const val MELONDS_DS_CORE_ID = "melondsds_libretro_android"
+    const val MELONDS_LEGACY_CORE_ID = "melonds_libretro_android"
+    internal fun dsCatalog(): List<CoreItem> = listOf(
+        CoreItem(MELONDS_DS_CORE_ID, "melonDS DS", "DS", "Runtime version shown after launch", true,
+            "Modern Nintendo DS emulation built on a newer melonDS implementation, offering expanded features, flexible dual-screen configurations and additional compatibility options. Recommended for capable Android devices.",
+            getAndroidCoreUrls(MELONDS_DS_CORE_ID).filterKeys { it != "x86" }, "Nintendo DS — Modern Core"),
+        CoreItem(MELONDS_LEGACY_CORE_ID, "melonDS Legacy", "DS", "Runtime version shown after launch", false,
+            "Classic Nintendo DS emulation with traditional dual-screen support, touchscreen controls and a lightweight feature set. A familiar alternative for older and mid-range Android devices.",
+            getAndroidCoreUrls(MELONDS_LEGACY_CORE_ID), "Nintendo DS — Classic Core")
+    )
+
     const val DOLPHIN_CORE_ID = "dolphin_libretro_android"
     const val PUAE_CORE_ID = "puae_libretro_android"
 
@@ -52,7 +66,8 @@ object CoreManager {
         DOLPHIN_CORE_ID to Platform.GAMECUBE,
         "pcsx2_libretro_android" to Platform.PS2,
         "desmume_libretro_android" to Platform.DS,
-        "melonds_libretro_android" to Platform.DS
+        "melonds_libretro_android" to Platform.DS,
+        "melondsds_libretro_android" to Platform.DS
     )
 
     sealed class DownloadState {
@@ -73,9 +88,11 @@ object CoreManager {
         val version: String,
         val isRecommended: Boolean,
         val description: String,
-        val downloadUrls: Map<String, String>
+        val downloadUrls: Map<String, String>,
+        val subtitle: String = ""
     )
 
+    private val installMutex = Mutex()
     private val _downloadState = MutableStateFlow<DownloadState>(DownloadState.Idle)
     val downloadState: StateFlow<DownloadState> = _downloadState
 
@@ -135,7 +152,27 @@ object CoreManager {
                 )
             )
         }
-        return@withContext items
+        return@withContext items.filterNot { it.coreId == MELONDS_DS_CORE_ID || it.coreId == MELONDS_LEGACY_CORE_ID }.map { if (it.platform == "DS") it.copy(isRecommended = false) else it } + dsCatalog()
+    }
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input -> val bytes = ByteArray(32768); while (true) { val n = input.read(bytes); if (n < 0) break; digest.update(bytes, 0, n) } }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+    fun recordRuntimeIdentity(context: Context, file: File) {
+        runCatching {
+            val line = File(Diagnostics.currentLogPath() + ".info").readLines().lastOrNull { it.startsWith("IDENTITY ") } ?: return
+            val identity = line.substringAfter("name=").substringBefore(" extensions=")
+            context.getSharedPreferences("core_runtime_identity", Context.MODE_PRIVATE).edit()
+                .putString(file.name, "${file.length()}|${file.lastModified()}|$identity").apply()
+        }
+    }
+    fun runtimeIdentity(context: Context, id: String): String? {
+        val coreDir = File(context.filesDir, "cores")
+        val file = listOf(File(coreDir, "$id.so"), File(coreDir, "lib$id.so")).firstOrNull { it.isFile } ?: return null
+        val value = context.getSharedPreferences("core_runtime_identity", Context.MODE_PRIVATE).getString(file.name, null) ?: return null
+        return value.removePrefix("${file.length()}|${file.lastModified()}|").takeIf { it != value }
     }
 
     fun getInstalledCores(context: Context): List<String> {
@@ -144,155 +181,65 @@ object CoreManager {
         return coresDir.listFiles { _, name -> name.endsWith(".so") }?.map { it.name } ?: emptyList()
     }
 
-    suspend fun downloadAndInstallCore(context: Context, coreItem: CoreItem): Boolean = withContext(Dispatchers.IO) {
+    suspend fun downloadAndInstallCore(context: Context, coreItem: CoreItem): Boolean = withContext(Dispatchers.IO) { installMutex.withLock {
         _downloadState.value = DownloadState.Preparing
         try {
-            // Global 45 second timeout for the core library itself. System
-            // files are fetched after this so they have their own budget.
-            var ok = withTimeout(45000L) {
-                val abi = getSupportedAbi()
-                val primaryUrl = coreItem.downloadUrls[abi] ?: coreItem.downloadUrls["arm64-v8a"]
-                if (primaryUrl == null) {
-                    _downloadState.value = DownloadState.Error("No compatible architecture package found for $abi")
-                    return@withTimeout false
-                }
-
-                // Generate fallback URL if it doesn't already have _libretro_android suffix
-                val fallbackUrl = if (!primaryUrl.contains("_libretro_android")) {
-                    primaryUrl.replace(".so.zip", "_libretro_android.so.zip")
-                } else null
-
-                val urlsToTry = listOfNotNull(primaryUrl, fallbackUrl)
-                var lastError = ""
-
-                for (downloadUrlString in urlsToTry) {
-                    try {
-                        Log.d(TAG, "Attempting core download from: $downloadUrlString")
-                        val url = URL(downloadUrlString)
-                        val connection = url.openConnection() as HttpURLConnection
-                        connection.connectTimeout = 10000 // 10s connect timeout
-                        connection.readTimeout = 15000    // 15s read timeout
-                        connection.connect()
-
-                        if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                            Log.w(TAG, "Download attempt failed for URL: $downloadUrlString - HTTP ${connection.responseCode}")
-                            lastError = "HTTP ${connection.responseCode}"
-                            continue // Try fallback URL if available
-                        }
-
-                        val fileLength = connection.contentLength
-                        Log.d(TAG, "Connected successfully. Content length: $fileLength bytes")
-                        val input = connection.inputStream
-                        val tempFile = File(context.cacheDir, "${coreItem.coreId}.tmp")
-                        val output = FileOutputStream(tempFile)
-
-                        val data = ByteArray(4096)
-                        var total: Long = 0
-                        var count: Int
-                        while (input.read(data).also { count = it } != -1) {
-                            total += count
-                            if (fileLength > 0) {
-                                _downloadState.value = DownloadState.Downloading(total.toFloat() / fileLength.toFloat())
-                            }
-                            output.write(data, 0, count)
-                        }
-                        output.flush()
-                        output.close()
-                        input.close()
-
-                        Log.d(TAG, "Downloaded total $total bytes. Starting extraction...")
-                        _downloadState.value = DownloadState.Extracting
-                        val coresDir = File(context.filesDir, "cores").also { it.mkdirs() }
-                        
-                        val targetFileName = when (coreItem.coreId) {
-                            "mupen64plus_next_gles3" -> "mupen64plus_next_gles3.so"
-                            else -> "${coreItem.coreId}.so"
-                        }
-                        val finalCoreFile = File(coresDir, targetFileName)
-
-                        if (downloadUrlString.endsWith(".zip", ignoreCase = true)) {
-                            Log.d(TAG, "Extracting zip...")
-                            val zipInput = ZipInputStream(tempFile.inputStream())
-                            // Prefer the entry whose name matches the .so we are about to
-                            // install. Taking the *first* .so in the archive silently
-                            // installs a helper library instead of the core when a
-                            // package ships more than one, which produces a file that
-                            // loads but behaves like the wrong core.
-                            val wantedEntryName = finalCoreFile.name
-                            var entry = zipInput.nextEntry
-                            var extracted = false
-                            var fallbackEntryName: String? = null
-                            val fallbackBuffer = java.io.ByteArrayOutputStream()
-                            while (entry != null) {
-                                if (!entry.isDirectory && entry.name.endsWith(".so", ignoreCase = true)) {
-                                    if (entry.name.substringAfterLast('/') == wantedEntryName) {
-                                        FileOutputStream(finalCoreFile).use { fos ->
-                                            zipInput.copyTo(fos)
-                                        }
-                                        Log.d(TAG, "Extracted '$wantedEntryName' from zip")
-                                        extracted = true
-                                        break
+            val abi = getSupportedAbi()
+            val primaryUrl = coreItem.downloadUrls[abi]
+                ?: throw IOException("No official ${coreItem.displayName} build is available for $abi")
+            CorePackage.validateId(coreItem.coreId)
+            val urlsToTry = listOfNotNull(primaryUrl, if (!primaryUrl.contains("_libretro_android"))
+                primaryUrl.replace(".so.zip", "_libretro_android.so.zip") else null)
+            val coresDir = File(context.filesDir, "cores").also { it.mkdirs() }
+            val archive = File.createTempFile("core-download-", ".zip", context.cacheDir)
+            val staged = File.createTempFile(".core-stage-", ".part", coresDir)
+            var ok = false
+            var lastError = ""
+            try {
+                withTimeout(90_000L) {
+                    for (address in urlsToTry) {
+                        val connection = URL(address).openConnection() as HttpURLConnection
+                        try {
+                            require(URL(address).protocol == "https") { "Core downloads require HTTPS" }
+                            connection.connectTimeout = 10_000; connection.readTimeout = 20_000
+                            if (connection.responseCode != HttpURLConnection.HTTP_OK)
+                                throw IOException("Official build unavailable for $abi (HTTP ${connection.responseCode})")
+                            connection.inputStream.use { input ->
+                                FileOutputStream(archive).use { output ->
+                                    val buffer = ByteArray(32768); var total = 0L
+                                    while (true) {
+                                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                        val count = input.read(buffer); if (count < 0) break
+                                        total += count
+                                        if (total > CorePackage.MAX_ARCHIVE) throw IOException("Core download exceeds size limit")
+                                        output.write(buffer, 0, count)
+                                        if (connection.contentLengthLong > 0) _downloadState.value = DownloadState.Downloading(total.toFloat() / connection.contentLengthLong)
                                     }
-                                    if (fallbackEntryName == null) {
-                                        fallbackEntryName = entry.name
-                                        zipInput.copyTo(fallbackBuffer)
-                                    }
+                                    output.fd.sync()
+                                    if (connection.contentLengthLong > 0 && total != connection.contentLengthLong) throw IOException("Truncated core download")
                                 }
-                                entry = zipInput.nextEntry
                             }
-                            zipInput.close()
-                            if (!extracted && fallbackEntryName != null) {
-                                Log.w(TAG, "Exact entry '$wantedEntryName' not found, falling back to '$fallbackEntryName'")
-                                finalCoreFile.writeBytes(fallbackBuffer.toByteArray())
-                                extracted = true
-                            }
-                            if (!extracted) {
-                                Log.w(TAG, "Exact naming not found, extracting first .so found...")
-                                val fallbackZipInput = ZipInputStream(tempFile.inputStream())
-                                var fallbackEntry = fallbackZipInput.nextEntry
-                                while (fallbackEntry != null) {
-                                    if (!fallbackEntry.isDirectory && fallbackEntry.name.endsWith(".so", ignoreCase = true)) {
-                                        FileOutputStream(finalCoreFile).use { fos ->
-                                            fallbackZipInput.copyTo(fos)
-                                        }
-                                        extracted = true
-                                        break
-                                    }
-                                    fallbackEntry = fallbackZipInput.nextEntry
-                                }
-                                fallbackZipInput.close()
-                            }
-                            
-                            if (!extracted) {
-                                _downloadState.value = DownloadState.Error("No library found in zip package")
-                                return@withTimeout false
-                            }
-                        } else {
-                            tempFile.copyTo(finalCoreFile, overwrite = true)
-                        }
-
-                        tempFile.delete()
-
-                        _downloadState.value = DownloadState.Verifying
-                        val diagCheck = LibraryDiagnostics.checkLibraryArchitecture(finalCoreFile)
-                        if (diagCheck.status == "MISMATCH") {
-                            finalCoreFile.delete()
-                            _downloadState.value = DownloadState.Error("Architecture mismatch: ${diagCheck.message}")
-                            return@withTimeout false
-                        }
-
-                        _downloadState.value = DownloadState.Success
-                        return@withTimeout true
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Attempt failed: ${e.message}")
-                        lastError = e.message ?: "Unknown error"
-                        continue 
+                            _downloadState.value = DownloadState.Extracting
+                            CorePackage.extract(archive, coreItem.coreId, staged)
+                            _downloadState.value = DownloadState.Verifying
+                            val audit = CorePackage.validateElf(staged, abi, android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE))
+                            val digest = sha256(staged)
+                            val destination = File(coresDir, "${coreItem.coreId}.so")
+                            // Same-filesystem POSIX replacement is atomic; old core survives any earlier failure.
+                            android.system.Os.rename(staged.absolutePath, destination.absolutePath)
+                            CoreUpdateChecker.recordInstalled(context, coreItem.coreId, address, digest, connection.getHeaderField("ETag"))
+                            val metadata = JSONObject().put("sha256", digest).put("abi", abi).put("source", address)
+                                .put("elf", audit).put("installedAt", System.currentTimeMillis())
+                            File(coresDir, "${coreItem.coreId}.install.json").writeText(metadata.toString(2))
+                            ok = true
+                            break
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled
+                        } catch (failure: Exception) { lastError = failure.message ?: "Download failed"
+                        } finally { connection.disconnect() }
                     }
                 }
-
-                _downloadState.value = DownloadState.Error("All download links failed. Last error: $lastError")
-                return@withTimeout false
-            }
+            } finally { archive.delete(); staged.delete() }
+            if (!ok) throw IOException(lastError.ifEmpty { "Core installation failed" })
 
             // Provision the system folder (Dolphin's `Sys`, configs, shader)
             // only once the core library itself landed successfully. Success is
@@ -310,15 +257,16 @@ object CoreManager {
             }
             ok
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Download timed out after 45 seconds")
+            Log.e(TAG, "Download timed out after 90 seconds")
             _downloadState.value = DownloadState.Error("Operation timed out. Please check your internet connection.")
-            return@withContext false
+            return@withLock false
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled
         } catch (e: Exception) {
             Log.e(TAG, "Global error: ${e.message}", e)
             _downloadState.value = DownloadState.Error(e.message ?: "Unknown installation failure")
-            return@withContext false
+            return@withLock false
         }
-    }
+    } }
 
     /**
      * Mirrors the storage directory resolution in MainActivity so that core
@@ -597,8 +545,12 @@ object CoreManager {
     }
 
     fun deleteCore(context: Context, coreId: String): Boolean {
-        val file = File(File(context.filesDir, "cores"), "${coreId}.so")
-        val removed = if (file.exists()) file.delete() else false
+        CorePackage.validateId(coreId)
+        if (installMutex.isLocked) return false
+        val dir = File(context.filesDir, "cores")
+        val files = listOf(File(dir, "$coreId.so"), File(dir, "lib$coreId.so"))
+        val removed = files.filter { it.exists() }.map { it.delete() }.any { it }
+        if (removed) File(dir, "$coreId.install.json").delete()
         removeCoreData(context, coreId)
         return removed
     }
@@ -659,7 +611,7 @@ object CoreManager {
 
         // --- Nintendo DS Cores ---
         // MelonDS: Recommended option for standard dual-screen layouts, high emulation fidelity, and touch stylus support.
-        list.add(CoreItem("melonds_libretro_android", "MelonDS", "DS", "0.9.5", true, "Modern, high-performance Nintendo DS core featuring highly accurate dual-screen presentation modes and layout swapping controls.", createUrls("melonds")))
+        list.add(CoreItem("melonds_libretro_android", "melonDS (legacy)", "DS", "Libretro nightly (runtime version in Diagnostics)", true, "Legacy melonDS implementation. Actual native version and file fingerprint are recorded in Diagnostics. melonDS DS is a separate core and is not installed automatically.", createUrls("melonds")))
         // DeSmuME: Alternative core with comprehensive save state mapping metrics and debug mechanics tools.
         list.add(CoreItem("desmume_libretro_android", "DeSmuME", "DS", "0.9.13", false, "Feature-rich Nintendo DS emulator core with advanced configuration tweaks and save state mechanics.", createUrls("desmume")))
 

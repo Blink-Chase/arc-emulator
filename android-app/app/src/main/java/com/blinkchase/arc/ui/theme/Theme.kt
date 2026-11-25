@@ -70,7 +70,9 @@ fun ArcEmuTheme(
         val activity = context as? Activity ?: return@SideEffect
         val window = activity.window
         window.navigationBarColor = colorScheme.background.toArgb()
-        window.navigationBarDividerColor = colorScheme.background.toArgb()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.navigationBarDividerColor = colorScheme.background.toArgb()
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
         }

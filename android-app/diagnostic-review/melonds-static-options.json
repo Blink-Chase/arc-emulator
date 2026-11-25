@@ -1,0 +1,357 @@
+{
+  "method": "Static ELF64 AArch64 RELATIVE relocations, v2 option layout; default validated against value table. Not runtime GET_VARIABLE output or game execution.",
+  "sha256": "3f954e5e28299eee8ec52ae1522ab8639cd0e7e1cb6a3ed47cacba71aa23730f",
+  "options": [
+    {
+      "key": "melonds_console_mode",
+      "default": "DS",
+      "values": [
+        "DS",
+        "DSi"
+      ],
+      "definition_address": "0x1f3c48"
+    },
+    {
+      "key": "melonds_boot_directly",
+      "default": "enabled",
+      "values": [
+        "disabled",
+        "enabled"
+      ],
+      "definition_address": "0x1f4480"
+    },
+    {
+      "key": "melonds_use_fw_settings",
+      "default": "disabled",
+      "values": [
+        "disabled",
+        "enabled"
+      ],
+      "definition_address": "0x1f4cb8"
+    },
+    {
+      "key": "melonds_language",
+      "default": "English",
+      "values": [
+        "Japanese",
+        "English",
+        "French",
+        "German",
+        "Italian",
+        "Spanish"
+      ],
+      "definition_address": "0x1f54f0"
+    },
+    {
+      "key": "melonds_randomize_mac_address",
+      "default": "disabled",
+      "values": [
+        "disabled",
+        "enabled"
+      ],
+      "definition_address": "0x1f5d28"
+    },
+    {
+      "key": "melonds_dsi_sdcard",
+      "default": "disabled",
+      "values": [
+        "disabled",
+        "enabled"
+      ],
+      "definition_address": "0x1f6560"
+    },
+    {
+      "key": "melonds_threaded_renderer",
+      "default": "disabled",
+      "values": [
+        "disabled",
+        "enabled"
+      ],
+      "definition_address": "0x1f6d98"
+    },
+    {
+      "key": "melonds_mic_input",
+      "default": "Blow Noise",
+      "values": [
+        "Blow Noise",
+        "White Noise"
+      ],
+      "definition_address": "0x1f75d0"
+    },
+    {
+      "key": "melonds_audio_bitrate",
+      "default": "Automatic",
+      "values": [
+        "Automatic",
+        "10-bit",
+        "16-bit"
+      ],
+      "definition_address": "0x1f7e08"
+    },
+    {
+      "key": "melonds_audio_interpolation",
+      "default": "None",
+      "values": [
+        "None",
+        "Linear",
+        "Cosine",
+        "Cubic"
+      ],
+      "definition_address": "0x1f8640"
+    },
+    {
+      "key": "melonds_touch_mode",
+      "default": "Mouse",
+      "values": [
+        "Mouse",
+        "Touch",
+        "Joystick",
+        "disabled"
+      ],
+      "definition_address": "0x1f8e78"
+    },
+    {
+      "key": "melonds_swapscreen_mode",
+      "default": "Toggle",
+      "values": [
+        "Toggle",
+        "Hold"
+      ],
+      "definition_address": "0x1f96b0"
+    },
+    {
+      "key": "melonds_screen_layout",
+      "default": "Top/Bottom",
+      "values": [
+        "Top/Bottom",
+        "Bottom/Top",
+        "Left/Right",
+        "Right/Left",
+        "Top Only",
+        "Bottom Only",
+        "Hybrid Top",
+        "Hybrid Bottom"
+      ],
+      "definition_address": "0x1f9ee8"
+    },
+    {
+      "key": "melonds_screen_gap",
+      "default": "0",
+      "values": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "25",
+        "26",
+        "27",
+        "28",
+        "29",
+        "30",
+        "31",
+        "32",
+        "33",
+        "34",
+        "35",
+        "36",
+        "37",
+        "38",
+        "39",
+        "40",
+        "41",
+        "42",
+        "43",
+        "44",
+        "45",
+        "46",
+        "47",
+        "48",
+        "49",
+        "50",
+        "51",
+        "52",
+        "53",
+        "54",
+        "55",
+        "56",
+        "57",
+        "58",
+        "59",
+        "60",
+        "61",
+        "62",
+        "63",
+        "64",
+        "65",
+        "66",
+        "67",
+        "68",
+        "69",
+        "70",
+        "71",
+        "72",
+        "73",
+        "74",
+        "75",
+        "76",
+        "77",
+        "78",
+        "79",
+        "80",
+        "81",
+        "82",
+        "83",
+        "84",
+        "85",
+        "86",
+        "87",
+        "88",
+        "89",
+        "90",
+        "91",
+        "92",
+        "93",
+        "94",
+        "95",
+        "96",
+        "97",
+        "98",
+        "99",
+        "100",
+        "101",
+        "102",
+        "103",
+        "104",
+        "105",
+        "106",
+        "107",
+        "108",
+        "109",
+        "110",
+        "111",
+        "112",
+        "113",
+        "114",
+        "115",
+        "116",
+        "117",
+        "118",
+        "119",
+        "120",
+        "121",
+        "122",
+        "123",
+        "124",
+        "125",
+        "126"
+      ],
+      "definition_address": "0x1fa720"
+    },
+    {
+      "key": "melonds_hybrid_small_screen",
+      "default": "Bottom",
+      "values": [
+        "Bottom",
+        "Top",
+        "Duplicate"
+      ],
+      "definition_address": "0x1faf58"
+    },
+    {
+      "key": "melonds_jit_enable",
+      "default": "enabled",
+      "values": [
+        "disabled",
+        "enabled"
+      ],
+      "definition_address": "0x1fb790"
+    },
+    {
+      "key": "melonds_jit_block_size",
+      "default": "32",
+      "values": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "25",
+        "26",
+        "27",
+        "28",
+        "29",
+        "30",
+        "31",
+        "32"
+      ],
+      "definition_address": "0x1fbfc8"
+    },
+    {
+      "key": "melonds_jit_branch_optimisations",
+      "default": "enabled",
+      "values": [
+        "disabled",
+        "enabled"
+      ],
+      "definition_address": "0x1fc800"
+    },
+    {
+      "key": "melonds_jit_literal_optimisations",
+      "default": "enabled",
+      "values": [
+        "disabled",
+        "enabled"
+      ],
+      "definition_address": "0x1fd038"
+    },
+    {
+      "key": "melonds_jit_fast_memory",
+      "default": "enabled",
+      "values": [
+        "disabled",
+        "enabled"
+      ],
+      "definition_address": "0x1fd870"
+    }
+  ]
+}

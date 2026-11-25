@@ -1,5 +1,7 @@
 package com.blinkchase.arc
 
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.graphics.BitmapFactory
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -68,6 +71,58 @@ fun PlatformBadge(platform: Platform) {
     }
 }
 
+object GameLocationResolver {
+    data class ResolvedLocation(
+        val displayPath: String,
+        val isDirect: Boolean,
+        val accessTypeLabel: String,
+        val friendlyLocation: String,
+        val fileName: String,
+        val exists: Boolean
+    )
+
+    fun resolve(context: Context, path: String): ResolvedLocation {
+        val isContent = path.startsWith("content://")
+        var directFile: java.io.File? = null
+        var isDirect = !isContent
+        var accessTypeLabel = "Direct Access"
+
+        if (isContent) {
+            accessTypeLabel = "SAF Access (Content URI)"
+            val uri = Uri.parse(path)
+            if (uri.authority == "com.android.externalstorage.documents") {
+                val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrDefault("")
+                if (docId.startsWith("primary:")) {
+                    val rel = docId.removePrefix("primary:")
+                    val candidate = java.io.File(Environment.getExternalStorageDirectory(), rel)
+                    if (candidate.exists() && candidate.canRead()) {
+                        directFile = candidate
+                        isDirect = true
+                        accessTypeLabel = "Direct Access (Reconstructed from SAF ID)"
+                    }
+                }
+            }
+        } else {
+            directFile = java.io.File(path)
+        }
+
+        val fileToInspect = directFile ?: java.io.File(path)
+        val fileName = fileToInspect.name.ifEmpty { path.substringAfterLast('/') }
+        val exists = fileToInspect.exists()
+        val friendly = Diagnostics.formatRomLocationStatic(directFile?.absolutePath ?: path)
+        val displayPath = directFile?.absolutePath ?: path
+
+        return ResolvedLocation(
+            displayPath = displayPath,
+            isDirect = isDirect,
+            accessTypeLabel = accessTypeLabel,
+            friendlyLocation = friendly,
+            fileName = fileName,
+            exists = exists
+        )
+    }
+}
+
 @Composable
 private fun GameFileLocationAction(game: GameFile, onShowLocation: () -> Unit) {
     DropdownMenuItem(
@@ -80,22 +135,42 @@ private fun GameFileLocationAction(game: GameFile, onShowLocation: () -> Unit) {
 @Composable
 private fun GameFileLocationDialog(game: GameFile, onDismiss: () -> Unit) {
     val context = LocalContext.current
-    val file = remember(game.path) { File(game.path) }
-    val parentDir = remember(file) { if (file.isDirectory) file else file.parentFile }
+    val prefs = remember { context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE) }
+    val showRawPath = remember { prefs.getBoolean("show_raw_path_in_info", false) }
+
+    val resolved = remember(game.path) { GameLocationResolver.resolve(context, game.path) }
+    val displayPath = if (showRawPath) resolved.displayPath else resolved.friendlyLocation
+    val file = remember(resolved.displayPath) { java.io.File(resolved.displayPath) }
+    val parentDir = remember(file) { if (file.isDirectory) file else if (resolved.isDirect) file.parentFile else null }
     val relatedFiles = remember(parentDir) {
         parentDir?.listFiles()?.filter { it.isFile && !it.name.startsWith(".") } ?: emptyList()
     }
-    val fileSizeFormatted = remember(file) {
-        if (file.exists() && file.isFile) {
+
+    val fileTypeFormatted = remember(file, resolved.exists) {
+        when {
+            resolved.exists && file.isDirectory -> "Directory / WHDLoad Install"
+            resolved.exists && file.isFile -> {
+                val ext = file.extension.lowercase()
+                if (ext in setOf("zip", "7z", "rar", "adz", "lha")) "Compressed Archive ($ext)"
+                else "Game ROM File ($ext)"
+            }
+            else -> "File Reference / SAF URI"
+        }
+    }
+
+    val fileSizeFormatted = remember(file, resolved.exists) {
+        if (resolved.exists && file.isFile) {
             val sizeMb = file.length().toDouble() / (1024 * 1024)
             if (sizeMb >= 1.0) String.format(java.util.Locale.US, "%.1f MB", sizeMb)
             else String.format(java.util.Locale.US, "%.1f KB", file.length().toDouble() / 1024)
-        } else if (file.exists() && file.isDirectory) {
-            "Directory / WHDLoad Install"
+        } else if (resolved.exists && file.isDirectory) {
+            "Directory"
         } else {
             "Unknown size"
         }
     }
+
+    var showDirectoryContents by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -107,49 +182,83 @@ private fun GameFileLocationDialog(game: GameFile, onDismiss: () -> Unit) {
             }
         },
         text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Text("Path:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                Spacer(modifier = Modifier.height(4.dp))
-                Surface(
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // File Name
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("File Name", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    Text(resolved.fileName, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                }
+
+                // Type & Size
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                    shape = MaterialTheme.shapes.small
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    SelectionContainer {
-                        Text(
-                            text = game.path,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(8.dp)
-                        )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Type", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        Text(fileTypeFormatted, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Size", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        Text(fileSizeFormatted, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
-                Spacer(modifier = Modifier.height(12.dp))
-                Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Size: $fileSizeFormatted", style = MaterialTheme.typography.bodyMedium)
-                    Text("Related files in folder: ${relatedFiles.size}", style = MaterialTheme.typography.bodyMedium)
-                }
-                if (relatedFiles.size > 1) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text("Other files in directory:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
-                    Spacer(modifier = Modifier.height(4.dp))
+
+                // File Path
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(if (showRawPath) "Raw File Path" else "File Path", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 120.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                         shape = MaterialTheme.shapes.small
                     ) {
-                        LazyColumn(
-                            modifier = Modifier.padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        SelectionContainer {
+                            Text(
+                                text = displayPath,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Optional Directory Contents
+                if (relatedFiles.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    OutlinedButton(
+                        onClick = { showDirectoryContents = !showDirectoryContents },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(if (showDirectoryContents) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (showDirectoryContents) "Hide other files in directory (${relatedFiles.size})" else "Show other files in directory (${relatedFiles.size})")
+                    }
+
+                    if (showDirectoryContents) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 140.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+                            shape = MaterialTheme.shapes.small
                         ) {
-                            items(relatedFiles.filter { it.absolutePath != file.absolutePath }) { relFile ->
-                                Text(
-                                    text = "• ${relFile.name}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                            LazyColumn(
+                                modifier = Modifier.padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                items(relatedFiles) { relFile ->
+                                    val isCurrent = relFile.absolutePath == file.absolutePath
+                                    Text(
+                                        text = "${if (isCurrent) "▶ " else "• "} ${relFile.name}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
@@ -159,8 +268,8 @@ private fun GameFileLocationDialog(game: GameFile, onDismiss: () -> Unit) {
         confirmButton = {
             TextButton(onClick = {
                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Game file location", game.path))
-                Toast.makeText(context, "File location copied", Toast.LENGTH_SHORT).show()
+                clipboard.setPrimaryClip(ClipData.newPlainText("Game file location", displayPath))
+                Toast.makeText(context, "Path copied", Toast.LENGTH_SHORT).show()
                 onDismiss()
             }) {
                 Text("Copy Path")

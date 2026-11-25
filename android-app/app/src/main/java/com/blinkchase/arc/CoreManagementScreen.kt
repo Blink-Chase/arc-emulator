@@ -35,6 +35,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlin.math.sin
 
 @Composable
@@ -52,6 +55,8 @@ fun CoreManagementScreen(onBack: () -> Unit) {
     var downloadingCoreId by remember { mutableStateOf<String?>(null) }
     var showErrorDialog by remember { mutableStateOf<String?>(null) }
     var isProfileExpanded by remember { mutableStateOf(false) }
+    var updateStatuses by remember { mutableStateOf<Map<String, CoreUpdateStatus>>(emptyMap()) }
+    var updateRevision by remember { mutableIntStateOf(0) }
     
     val downloadState by CoreManager.downloadState.collectAsState()
     val hardwareProfile = remember { HardwareManager.getDeviceProfile(context) }
@@ -65,13 +70,31 @@ fun CoreManagementScreen(onBack: () -> Unit) {
         installedCores = CoreManager.getInstalledCores(context)
     }
 
+    LaunchedEffect(coreItems, installedCores, updateRevision, downloadingCoreId) {
+        if (downloadingCoreId != null) return@LaunchedEffect
+        val installedIds = installedCores.map { it.removePrefix("lib").removeSuffix(".so") }.toSet()
+        val limiter = Semaphore(2)
+        coroutineScope {
+            coreItems.filter { it.coreId in installedIds }.forEach { item ->
+                launch {
+                    limiter.withPermit {
+                        val status = CoreUpdateChecker.check(context, item)
+                        updateStatuses = updateStatuses + (item.coreId to status)
+                    }
+                }
+            }
+        }
+    }
+
     // Handle global download state transitions for the UI
     LaunchedEffect(downloadState) {
         when (downloadState) {
             is CoreManager.DownloadState.Success -> {
                 if (hapticEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                downloadingCoreId?.let { updateStatuses = updateStatuses + (it to CoreUpdateStatus.CURRENT) }
                 downloadingCoreId = null
                 refreshInstalledList()
+                updateRevision++
             }
             is CoreManager.DownloadState.Error -> {
                 showErrorDialog = (downloadState as CoreManager.DownloadState.Error).message
@@ -87,7 +110,7 @@ fun CoreManagementScreen(onBack: () -> Unit) {
     val filteredCores = remember(selectedTab, coreItems, hardwareProfile, installedCores) {
         if (selectedTab == 0) {
             // Show exactly 1 recommended core per console as requested
-            coreItems.filter { it.isRecommended }
+            coreItems.filter { it.isRecommended || it.coreId == CoreManager.MELONDS_LEGACY_CORE_ID }
         } else {
             // Show every single core available
             coreItems
@@ -197,11 +220,12 @@ fun CoreManagementScreen(onBack: () -> Unit) {
                 ) {
                     items(filteredCores, key = { it.coreId }) { item ->
                         CoreCard(
-                            item = item,
-                            isInstalled = installedCores.contains("${item.coreId}.so"),
+                            item = item.copy(version = CoreManager.runtimeIdentity(context, item.coreId) ?: item.version),
+                            isInstalled = installedCores.any { it.removePrefix("lib").removeSuffix(".so") == item.coreId },
                             isDownloading = downloadingCoreId == item.coreId,
                             downloadState = if (downloadingCoreId == item.coreId) downloadState else CoreManager.DownloadState.Idle,
                             isAnyDownloading = downloadingCoreId != null,
+                            updateAvailable = updateStatuses[item.coreId] == CoreUpdateStatus.AVAILABLE,
                             onInstall = {
                                 if (hapticEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 downloadingCoreId = item.coreId
@@ -277,6 +301,7 @@ fun CoreCard(
     isDownloading: Boolean,
     downloadState: CoreManager.DownloadState,
     isAnyDownloading: Boolean,
+    updateAvailable: Boolean = false,
     onInstall: () -> Unit,
     onUninstall: () -> Unit
 ) {
@@ -307,11 +332,11 @@ fun CoreCard(
                         )
                         if (item.isRecommended) {
                             Spacer(modifier = Modifier.width(8.dp))
-                            Icon(Icons.Default.Star, null, tint = Color(0xFFFFB74D), modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.Star, contentDescription = "Recommended", tint = Color(0xFFFFB74D), modifier = Modifier.size(18.dp))
                         }
                     }
                     Text(
-                        text = "System: ${item.platform} • v${item.version}",
+                        text = (item.subtitle.ifEmpty { "System: ${item.platform}" }) + " • ${item.version}",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.Gray
                     )
@@ -322,6 +347,7 @@ fun CoreCard(
                     AnimatedContent(
                         targetState = when {
                             isDownloading -> "loading"
+                            isInstalled && updateAvailable -> "update"
                             isInstalled -> "installed"
                             else -> "idle"
                         },
@@ -342,9 +368,14 @@ fun CoreCard(
                                     )
                                 }
                             }
-                            "installed" -> {
-                                IconButton(onClick = onUninstall) {
-                                    Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error)
+                            "installed", "update" -> {
+                                Row {
+                                    if (state == "update") {
+                                        TextButton(onClick = onInstall, enabled = !isAnyDownloading) { Text("Update") }
+                                    }
+                                    IconButton(onClick = onUninstall, enabled = !isAnyDownloading) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Delete core", tint = MaterialTheme.colorScheme.error)
+                                    }
                                 }
                             }
                             "idle" -> {
@@ -366,6 +397,7 @@ fun CoreCard(
             
             Spacer(modifier = Modifier.height(12.dp))
             Text(text = item.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (item.coreId == CoreManager.MELONDS_DS_CORE_ID) Text("Arc currently supports software rendering and vertical dual screens. Cartridge saves and states are separate from legacy melonDS; no automatic migration. Other layouts and hardware rendering are not exposed.", style = MaterialTheme.typography.labelSmall)
             if (item.coreId == CoreManager.PUAE_CORE_ID) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(

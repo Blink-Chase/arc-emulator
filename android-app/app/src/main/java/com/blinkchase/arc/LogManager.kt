@@ -63,10 +63,10 @@ object LogManager {
 
         job = scope.launch {
             try {
-                // Clear existing logcat buffer to start fresh for this session
-                Runtime.getRuntime().exec("logcat -c").waitFor()
+                // Supplementary live view only; persistent records survive this process.
+                // Never clear evidence from the previous process. Persistent diagnostics are independent of Logcat.
                 
-                val process = Runtime.getRuntime().exec("logcat -v time")
+                val process = Runtime.getRuntime().exec(arrayOf("logcat", "--pid=${android.os.Process.myPid()}", "-v", "time"))
                 val reader = BufferedReader(InputStreamReader(process.inputStream))
                 
                 var lastEntry: LogEntry? = null
@@ -116,6 +116,8 @@ object LogManager {
     }
 
     private fun addEntryToBuffer(entry: LogEntry) {
+        // ArcNative and Utils.Logger already write directly; avoid persisting frame/input noise twice.
+        if (entry.tag != "ArcNative") Diagnostics.record(entry.level, entry.tag, entry.message)
         logBuffer.add(entry)
         while (logBuffer.size > MAX_BUFFER_SIZE) {
             logBuffer.poll()
@@ -152,30 +154,9 @@ object LogManager {
 
     fun getBufferedLogs(): List<LogEntry> = logBuffer.toList()
 
-    fun exportLogs(context: Context): String? {
-        val timestamp = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(Date())
-        val fileName = "arc_log_$timestamp.txt"
-        
-        val logsDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "Arc/logs")
-        if (!logsDir.exists() && !logsDir.mkdirs()) return null
-        
-        val file = File(logsDir, fileName)
-        return try {
-            file.bufferedWriter().use { writer ->
-                writer.write("--- Arc Emulator Session Log ---\n")
-                writer.write("Device: ${Build.MODEL} (Android ${Build.VERSION.RELEASE})\n")
-                writer.write("Exported at: ${Date()}\n\n")
-                
-                logBuffer.forEach { entry ->
-                    writer.write(entry.toExportString() + "\n")
-                }
-            }
-            file.absolutePath
-        } catch (e: Exception) {
-            Log.e("LogManager", "Failed to export logs", e)
-            null
-        }
-    }
+    fun exportLogs(context: Context): String? = runCatching {
+        Diagnostics.export(false).also { Diagnostics.share(context, it) }.absolutePath
+    }.getOrNull()
 
     fun saveCrashLog(context: Context, throwable: Throwable): String? {
         val logsDir = File(context.cacheDir, "logs").also { it.mkdirs() }

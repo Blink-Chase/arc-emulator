@@ -69,6 +69,7 @@ fun GameScreen(
     onReset: () -> Unit,
     onFastForward: (Boolean) -> Unit,
     onControllerMapping: () -> Unit = {},
+    onGoToBios: () -> Unit = {},
     onQuit: () -> Unit = {},
     inputManager: InputManager? = null
 ) {
@@ -77,6 +78,10 @@ fun GameScreen(
     val prefs = remember { context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE) }
     val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
+    DisposableEffect(Unit) {
+        val releaseArtworkPause = ScraperService.pauseForGameplay()
+        onDispose { releaseArtworkPause() }
+    }
     
     // orientation check
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -97,6 +102,9 @@ fun GameScreen(
     var controlsVisible by rememberSaveable { mutableStateOf(true) }
     var gameSurfaceView by remember { mutableStateOf<SurfaceView?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
+    var dsPlaceholders by remember { mutableStateOf(emptyList<DsPlaceholderRecovery.Candidate>()) }
+    var showPlaceholderConfirmation by remember { mutableStateOf(false) }
+    var placeholderRecoveryBusy by remember { mutableStateOf(false) }
     var isLeaving by remember { mutableStateOf(false) }
     var selectedButtonId by remember { mutableStateOf<Int?>(null) }
     var showTemplateManager by rememberSaveable { mutableStateOf(false) }
@@ -146,7 +154,7 @@ fun GameScreen(
                         val currentSamples = mainActivity?.samplesWritten?.get() ?: 0L
                         val diff = currentSamples - lastSamples
                         val rate = mainActivity?.targetSampleRate ?: 44100
-                        val audioSpeed = if (rate > 0) diff.toFloat() / rate * 100f else 0f
+                        val audioSpeed = if (rate > 0) diff.toFloat() / (rate * 2f) * 100f else 0f
                         val targetFps = mainActivity?.getGameFrameRate() ?: 60.0
                         val frameSpeed = if (targetFps > 0.0) fps.toFloat() / targetFps * 100f else 0f
                         // Audio can be delayed or unavailable while Dolphin is booting.
@@ -301,11 +309,70 @@ fun GameScreen(
                     } else {
                         android.util.Log.e("GameScreen", "Failed to load game: ${result.errorMessage}")
                         loadError = result.errorMessage
+                        dsPlaceholders = result.dsPlaceholders
                     }
                 }
             }
         }
     }
+
+    if (showPlaceholderConfirmation) AlertDialog(
+        onDismissRequest = { if (!placeholderRecoveryBusy) showPlaceholderConfirmation = false },
+        title = { Text("Nintendo DS BIOS files are optional.") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Invalid zero-filled placeholder files were detected in the system directory (${dsPlaceholders.joinToString { it.relativePath }}). These placeholders cause legacy melonDS emulation to crash.")
+                Text("Selecting **Skip BIOS & Play** will safely back up these placeholders to ${File(storageDir, "bios-backups/invalid-ds").absolutePath}, remove them from the active core directory, and automatically launch your game using the core's built-in BIOS fallback.")
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !placeholderRecoveryBusy,
+                onClick = {
+                    scope.launch {
+                        placeholderRecoveryBusy = true
+                        try {
+                            withContext(Dispatchers.IO) {
+                                check(mainActivity?.nativeSessionStopped() == true && mainActivity.audioSessionStopped()) { "Stop the emulation session first" }
+                                val currentPlaceholders = DsPlaceholderRecovery.find(storageDir)
+                                check(currentPlaceholders.size == dsPlaceholders.size && currentPlaceholders.all { cp -> dsPlaceholders.any { it.relativePath == cp.relativePath && it.fingerprint == cp.fingerprint } }) {
+                                    "System files changed; inspect and confirm again"
+                                }
+                                DsPlaceholderRecovery.backUpAndRemove(storageDir, dsPlaceholders)
+                            }
+                            showPlaceholderConfirmation = false; dsPlaceholders = emptyList()
+                            loadError = null; loadAttempted = false
+                            startGameLoading()
+                        } catch (e: Exception) {
+                            loadError = "Recovery stopped: ${e.message}. Any completed removals have verified backups; inspect BIOS Manager before retrying."
+                            showPlaceholderConfirmation = false
+                        } finally { placeholderRecoveryBusy = false }
+                    }
+                }
+            ) {
+                Text("Skip BIOS & Play")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    enabled = !placeholderRecoveryBusy,
+                    onClick = {
+                        showPlaceholderConfirmation = false
+                        onGoToBios()
+                    }
+                ) {
+                    Text("Manage BIOS")
+                }
+                TextButton(
+                    enabled = !placeholderRecoveryBusy,
+                    onClick = { showPlaceholderConfirmation = false }
+                ) {
+                    Text("Cancel")
+                }
+            }
+        }
+    )
 
     val isAnyMenuOpen = showMenu || showControlSettings || showCheats || showSaveManager || showTemplateManager || showSaveTemplateDialog
 
@@ -401,19 +468,244 @@ fun GameScreen(
             }
         }
 
-        // Loading overlay
+        // Loading overlay / Error modal dialog
         if (!isGameLoaded) {
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.9f)), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
-                    if (loadError != null) {
-                        Icon(Icons.Default.Warning, "Error", tint = Color.Red, modifier = Modifier.size(48.dp))
-                        Spacer(Modifier.height(16.dp))
-                        Text("Error: $loadError", color = Color.Red)
-                        Spacer(Modifier.height(16.dp))
-                        Button(onClick = ::quitToLibrary) {
-                            Text("Back to Library")
+            if (loadError != null) {
+                val isBiosError = dsPlaceholders.isNotEmpty() && (loadError?.startsWith("BIOS_INVALID_PLACEHOLDERS") == true || loadError?.contains("Zero-filled DS placeholders", true) == true)
+                if (isBiosError) {
+                    android.util.Log.d("ArcDsError", "DS_ERROR_SHOWN: error=$loadError")
+                    AlertDialog(
+                        onDismissRequest = { /* Modal error dialog */ },
+                        confirmButton = {},
+                        title = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.Warning, contentDescription = "Error", tint = MaterialTheme.colorScheme.error)
+                                Text(
+                                    text = "Nintendo DS BIOS Issue",
+                                    style = MaterialTheme.typography.titleLarge
+                                )
+                            }
+                        },
+                        text = {
+                            Column(
+                                modifier = Modifier
+                                    .verticalScroll(rememberScrollState())
+                                    .fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Arc detected invalid, zero-filled BIOS or firmware files that may cause legacy melonDS to crash.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                                if (dsPlaceholders.isNotEmpty()) {
+                                    Text(
+                                        text = "Detected files",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = dsPlaceholders.joinToString { it.relativePath },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "External BIOS files are optional for standard Nintendo DS games.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "Skip & Play safely removes these invalid files and retries using the built-in BIOS. Temporary copies are cleaned up after recovery.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (dsPlaceholders.isNotEmpty()) {
+                                    Button(
+                                        enabled = !placeholderRecoveryBusy,
+                                        onClick = {
+                                            android.util.Log.d("ArcDsError", "DS_SKIP_CLICKED")
+                                            scope.launch {
+                                                placeholderRecoveryBusy = true
+                                                android.util.Log.d("ArcDsError", "DS_BACKUP_STARTED")
+                                                try {
+                                                    withContext(Dispatchers.IO) {
+                                                        runCatching { mainActivity?.quitGame() }
+                                                        val currentPlaceholders = DsPlaceholderRecovery.find(storageDir)
+                                                        check(currentPlaceholders.size == dsPlaceholders.size && currentPlaceholders.all { cp -> dsPlaceholders.any { it.relativePath == cp.relativePath && it.fingerprint == cp.fingerprint } }) {
+                                                            "System files changed; inspect and confirm again"
+                                                        }
+                                                        DsPlaceholderRecovery.backUpAndRemove(storageDir, dsPlaceholders, context.cacheDir)
+                                                    }
+                                                    android.util.Log.d("ArcDsError", "DS_BACKUP_FINISHED")
+                                                    dsPlaceholders = emptyList()
+                                                    loadError = null
+                                                    loadAttempted = false
+                                                    android.util.Log.d("ArcDsError", "DS_RETRY_STARTED")
+                                                    startGameLoading()
+                                                    android.util.Log.d("ArcDsError", "DS_RETRY_FINISHED")
+                                                    runCatching { DsPlaceholderRecovery.cleanupQuarantine(context.cacheDir, storageDir) }
+                                                } catch (e: Exception) {
+                                                    android.util.Log.e("ArcDsError", "DS_BACKUP_FAILED / DS_RETRY_FAILED: ${e.message}", e)
+                                                    loadError = "Recovery stopped: ${e.message}. Any completed removals have verified backups; inspect BIOS Manager before retrying."
+                                                } finally {
+                                                    placeholderRecoveryBusy = false
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                                    ) {
+                                        if (placeholderRecoveryBusy) {
+                                            CircularProgressIndicator(modifier = Modifier.size(20.dp), color = MaterialTheme.colorScheme.onPrimary, strokeWidth = 2.dp)
+                                        } else {
+                                            Text("Skip & Play")
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        enabled = !placeholderRecoveryBusy,
+                                        onClick = {
+                                            android.util.Log.d("ArcDsError", "DS_LIBRARY_CLICKED")
+                                            quitToLibrary()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Library")
+                                    }
+                                    TextButton(
+                                        enabled = !placeholderRecoveryBusy,
+                                        onClick = {
+                                            android.util.Log.d("ArcDsError", "DS_MANAGE_CLICKED")
+                                            onGoToBios()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Manage BIOS")
+                                    }
+                                }
+                            }
                         }
-                    } else {
+                    )
+                } else {
+                    android.util.Log.d("ArcGameError", "GAME_STARTUP_ERROR_SHOWN: error=$loadError")
+                    AlertDialog(
+                        onDismissRequest = { /* Modal */ },
+                        confirmButton = {},
+                        title = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.Warning, contentDescription = "Error", tint = MaterialTheme.colorScheme.error)
+                                Text(
+                                    text = "Game Couldn't Start",
+                                    style = MaterialTheme.typography.titleLarge
+                                )
+                            }
+                        },
+                        text = {
+                            Column(
+                                modifier = Modifier
+                                    .verticalScroll(rememberScrollState())
+                                    .fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Arc couldn't load this game.",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                                Text(
+                                    text = "Game: ${File(gamePath).name.ifEmpty { gameName }}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Reason: ${loadError ?: "Unknown error"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        android.util.Log.d("ArcGameError", "GAME_SHARE_REPORT_CLICKED")
+                                        scope.launch {
+                                            try {
+                                                val file = withContext(Dispatchers.IO) { Diagnostics.export(false) }
+                                                Diagnostics.share(context, file)
+                                            } catch (e: Exception) {
+                                                Toast.makeText(context, "Could not share diagnostic report: ${e.message}", Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Share Report")
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            loadError = null
+                                            loadAttempted = false
+                                            startGameLoading()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Retry")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { quitToLibrary() },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Library")
+                                    }
+                                }
+                            }
+                        }
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.9f))
+                        .clickable(enabled = true) {},
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
                         CircularProgressIndicator(color = Color.White, modifier = Modifier.size(64.dp), strokeWidth = 4.dp)
                         Spacer(Modifier.height(24.dp))
                         Text("Loading game...", color = Color.White, style = MaterialTheme.typography.titleMedium)
@@ -902,6 +1194,7 @@ fun GameMenuDialog(
                 var vulkanRequested by remember { mutableStateOf(mainActivity?.nativeIsVulkanRequested() ?: true) }
                 var vulkanActive by remember { mutableStateOf(mainActivity?.nativeIsVulkanActive() ?: false) }
                 val coreSupportsVulkan = remember { mainActivity?.nativeCoreSupportsVulkan() ?: false }
+                if (platform != Platform.DS) {
                 OutlinedButton(
                     onClick = {
                         val newState = !vulkanRequested
@@ -923,6 +1216,7 @@ fun GameMenuDialog(
                         else append(" [Inactive/SW]")
                     })
                 }
+                } else Text("Renderer: Software", style = MaterialTheme.typography.bodySmall)
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 OutlinedButton(onClick = onReset, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.Refresh, null); Spacer(Modifier.width(8.dp)); Text("Reset Game")
@@ -946,6 +1240,7 @@ fun GameMenuDialog(
                 Button(onClick = onQuit, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
                     Icon(Icons.AutoMirrored.Filled.ExitToApp, null); Spacer(Modifier.width(8.dp)); Text("Quit Game")
                 }
+                DeveloperTesting(inGame = true)
             }
         },
         confirmButton = {}

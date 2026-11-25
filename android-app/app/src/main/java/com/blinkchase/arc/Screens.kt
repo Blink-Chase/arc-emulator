@@ -198,7 +198,7 @@ fun ArcHomeScreen(
                 Button(onClick = {
                     val path = LogManager.exportLogs(context)
                     if (path != null) {
-                        Toast.makeText(context, "Logs exported to Documents/Arc/logs/", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "Diagnostic report ready to share", Toast.LENGTH_LONG).show()
                     }
                     showSmartCrashDialog = false
                     prefs.edit { remove(MainActivity.KEY_CRASH_PENDING) }
@@ -645,7 +645,9 @@ fun SettingsScreen(
     var hideTouchOnController by remember { mutableStateOf(prefs.getBoolean(MainActivity.KEY_HIDE_TOUCH_ON_CONTROLLER, true)) }
     var controllerDeadzone by remember { mutableFloatStateOf(prefs.getFloat(MainActivity.KEY_CONTROLLER_DEADZONE, 0.15f)) }
     var showCoreSelectorFor by remember { mutableStateOf<Platform?>(null) }
+    var showRomDirectories by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var showLibraryChecks by remember { mutableStateOf(false) }
     var showHiddenGamesDialog by remember { mutableStateOf(false) }
     var showWipeConfirm by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
@@ -671,24 +673,42 @@ fun SettingsScreen(
         }
     }
 
-    val pathLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        uri?.let {
-            try {
-                SafRomStorage.persistTreeReadPermission(context, it)
-                val new = customPaths + it.toString()
-                customPaths = new
-                scanMode = 1
-                prefs.edit {
-                    putStringSet(MainActivity.KEY_CUSTOM_PATHS, new)
-                    putInt(MainActivity.KEY_SCAN_MODE, 1)
+    if (showCoreSelectorFor == Platform.DS) {
+        val selected = prefs.getString("core_pref_DS", null)
+        val choices = listOf(
+            CoreManager.MELONDS_DS_CORE_ID to "melonDS DS — Recommended · Modern",
+            CoreManager.MELONDS_LEGACY_CORE_ID to "melonDS Legacy — Classic",
+            "desmume_libretro_android" to "DeSmuME"
+        )
+        AlertDialog(onDismissRequest = { showCoreSelectorFor = null },
+            title = { Text("Nintendo DS Core") },
+            text = { Column {
+                Text("melonDS DS uses separate cartridge saves and states. Legacy states are incompatible. No saves are moved or copied when switching.")
+                choices.forEach { (id, label) ->
+                    val installed = installedCores.contains(id)
+                    Row(Modifier.fillMaxWidth().clickable {
+                        prefs.edit { putString("core_pref_DS", id) }; showCoreSelectorFor = null
+                    }, verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected == id, {
+                            prefs.edit { putString("core_pref_DS", id) }; showCoreSelectorFor = null
+                        })
+                        Text(label + if (installed) " · Installed" else " · Install required", Modifier.weight(1f))
+                    }
                 }
-                refreshKey++
-                onRefresh()
-            } catch (e: Exception) {
-                Log.e("ArcStorage", "Unable to retain access to selected ROM folder", e)
-                Toast.makeText(context, "Could not keep access to that folder: ${e.message}", Toast.LENGTH_LONG).show()
-            }
-        }
+            } },
+            confirmButton = { TextButton(onClick = { showCoreSelectorFor = null; onGoToCoreManagement() }) { Text("Core Downloader") } },
+            dismissButton = { TextButton(onClick = { showCoreSelectorFor = null }) { Text("Close") } })
+    }
+
+    if (showRomDirectories) {
+        RomScanSettings(prefs, onRefresh, { showRomDirectories = false })
+        return
+    }
+
+    if (showDiagnostics) {
+        DiagnosticsScreen(onBack = { showDiagnostics = false }, onLibraryChecks = { showLibraryChecks = true })
+        if (showLibraryChecks) DiagnosticsDialog(context = context) { showLibraryChecks = false }
+        return
     }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -700,7 +720,7 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.width(16.dp))
                     Column {
                         Text("Profile", style = MaterialTheme.typography.titleMedium)
-                        Text("Version 1.7.0 (Latest)", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                        Text("Version ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
                     }
                 }
             }
@@ -851,65 +871,24 @@ fun SettingsScreen(
                     IconButton(onClick = { libViewStyle = 1; prefs.edit { putInt(MainActivity.KEY_LIBRARY_VIEW_STYLE, 1) } }) { Icon(Icons.Default.GridView, null, tint = if (libViewStyle == 1) MaterialTheme.colorScheme.primary else Color.Gray) }
                 }
             }
-            SettingsItem(title = "Scan Mode", subtitle = if (scanMode == 0) "Auto (Documents)" else "Custom Folders") {
-                Switch(checked = scanMode == 1, onCheckedChange = { 
-                    scanMode = if (it) 1 else 0
-                    prefs.edit { putInt(MainActivity.KEY_SCAN_MODE, scanMode) } 
-                    onRefresh()
-                })
+            SettingsItem(title = "Nintendo DS Core", subtitle = "Choose independently; existing saves and states are preserved") {
+                OutlinedButton(onClick = { showCoreSelectorFor = Platform.DS }) { Text("Choose") }
             }
-            if (scanMode == 1) {
-                Card(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
-                ) {
-                    Column(modifier = Modifier.padding(8.dp)) {
-                        customPaths.forEach { path ->
-                            ListItem(
-                                headlineContent = {
-                                    Text(
-                                        if (path.startsWith("content://")) "External storage folder" else path.split("/").last(),
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                },
-                                supportingContent = {
-                                    Text(
-                                        if (path.startsWith("content://")) "SAF permission saved" else path,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                },
-                                trailingContent = {
-                                    IconButton(onClick = { 
-                                        val new = customPaths - path
-                                        customPaths = new
-                                        prefs.edit { putStringSet(MainActivity.KEY_CUSTOM_PATHS, new) }
-                                        if (path.startsWith("content://")) {
-                                            try {
-                                                SafRomStorage.releaseTreeReadPermission(context, Uri.parse(path))
-                                            } catch (e: Exception) {
-                                                Log.w("ArcStorage", "Unable to release removed folder permission", e)
-                                            }
-                                        }
-                                        refreshKey++
-                                        onRefresh()
-                                    }) { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }
-                                },
-                                colors = ListItemDefaults.colors(containerColor = Color.Transparent)
-                            )
-                        }
-                        
-                        TextButton(
-                            onClick = { pathLauncher.launch(null) },
-                            modifier = Modifier.align(Alignment.End)
-                        ) {
-                            Icon(Icons.Default.Add, null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Add Folder")
-                        }
+            SettingsItem(title = "ROM Scan Settings", subtitle = "Current directories, full paths and scanning") {
+                OutlinedButton(onClick = { showRomDirectories = true }) { Text("Manage") }
+            }
+            SettingsItem(
+                title = "Raw File Path in File Info",
+                subtitle = "Display exact raw underlying system path or content URI instead of friendly folder view"
+            ) {
+                var showRawPath by remember { mutableStateOf(prefs.getBoolean("show_raw_path_in_info", false)) }
+                Switch(
+                    checked = showRawPath,
+                    onCheckedChange = {
+                        showRawPath = it
+                        prefs.edit { putBoolean("show_raw_path_in_info", it) }
                     }
-                }
+                )
             }
             var isScraping by remember { mutableStateOf(false) }
             var scrapeMessage by remember { mutableStateOf("Download missing game posters") }
@@ -978,18 +957,9 @@ fun SettingsScreen(
             }
             SettingsItem(title = "Import Cores Manually", subtitle = "Load Libretro .so files") { Button(onClick = { coreImporter.launch("*/*") }) { Text("Import") } }
             SettingsItem(title = "BIOS Manager", subtitle = "Manage system firmware files") { Button(onClick = onGoToBios) { Text("Open") } }
-            SettingsItem(title = "Diagnostics", subtitle = "Troubleshoot emulator issues") { Button(onClick = { showDiagnostics = true }) { Text("Run") } }
-            SettingsItem(title = "Logs", subtitle = "Export session logs for debugging") { 
-                Button(onClick = {
-                    val path = LogManager.exportLogs(context)
-                    if (path != null) {
-                        Toast.makeText(context, "Logs exported to Documents/Arc/logs/", Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(context, "Export Failed", Toast.LENGTH_SHORT).show()
-                    }
-                }) { 
-                    Text("Export") 
-                } 
+            SettingsItem(title = "Diagnostics", subtitle = "Previous sessions, crash history and reports") { Button(onClick = { showDiagnostics = true }) { Text("Open") } }
+            SettingsItem(title = "Logs", subtitle = "View persistent logs or share a diagnostic report") {
+                Button(onClick = { showDiagnostics = true }) { Text("Open") }
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onGoToAbout, modifier = Modifier.weight(1f)) { Text("About") }
@@ -1021,7 +991,7 @@ fun SettingsScreen(
 
     if (showWipeConfirm) { DestructiveActionDialog(title = "Wipe Library?", message = "This will remove all games from your database. Physical ROMs will not be deleted.", onConfirm = { scope.launch(Dispatchers.IO) { gameDao.deleteAll() }; Toast.makeText(context, "Library Cleared", Toast.LENGTH_SHORT).show() }, onDismiss = { showWipeConfirm = false }) }
     if (showResetConfirm) { DestructiveActionDialog(title = "Reset All Settings?", message = "This will clear all preferences and controller layouts.", onConfirm = { prefs.edit { clear() }; Toast.makeText(context, "Settings Reset", Toast.LENGTH_SHORT).show(); refreshKey++ }, onDismiss = { showResetConfirm = false }) }
-    if (showDiagnostics) { DiagnosticsDialog(context = context) { showDiagnostics = false } }
+
     if (showHiddenGamesDialog) {
         AlertDialog(
             onDismissRequest = { showHiddenGamesDialog = false },
@@ -1245,164 +1215,6 @@ fun SearchScreen(
 }
 
 @Composable
-fun BiosScreen(
-    storageDir: File,
-    onBack: () -> Unit
-) {
-    val context = LocalContext.current
-    var refreshKey by remember { mutableIntStateOf(0) }
-    val biosCheckResults = remember(refreshKey) { BiosManager.scanBiosFiles(storageDir) }
-    val systemDir = remember { File(storageDir, "system").also { it.mkdirs() } }
-
-    val biosPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        uri?.let {
-            val fileName = Utils.getFileName(context, it)
-            if (fileName != null) {
-                try {
-                    context.contentResolver.openInputStream(it)?.use { input ->
-                        val importedFile = File(systemDir, fileName)
-                        importedFile.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                        if (fileName.lowercase().replace("-", "").contains("scph39001")) {
-                            val pcsx2BiosDir = File(systemDir, "pcsx2/bios").also { it.mkdirs() }
-                            val canonical = File(pcsx2BiosDir, "scph39001.bin")
-                            val rootCanonical = File(systemDir, "scph39001.bin")
-                            systemDir.walkTopDown()
-                                .filter { candidate ->
-                                    candidate.isFile &&
-                                        candidate.name.lowercase().replace("-", "").contains("scph39001") &&
-                                        candidate.absolutePath != importedFile.absolutePath &&
-                                        candidate.absolutePath != canonical.absolutePath &&
-                                        candidate.absolutePath != rootCanonical.absolutePath
-                                }
-                                .forEach { it.delete() }
-                            importedFile.inputStream().use { biosInput ->
-                                canonical.outputStream().use { biosOutput -> biosInput.copyTo(biosOutput) }
-                            }
-                            canonical.copyTo(rootCanonical, overwrite = true)
-                            if (importedFile.absolutePath != canonical.absolutePath) {
-                                importedFile.delete()
-                            }
-                            Toast.makeText(context, "Replaced PS2 BIOS at ${canonical.absolutePath}", Toast.LENGTH_LONG).show()
-                        }
-                    }
-                    Toast.makeText(context, "Imported $fileName", Toast.LENGTH_SHORT).show()
-                    refreshKey++
-                } catch (e: Exception) {
-                    Toast.makeText(context, "Import Failed: ${e.message}", Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-    }
-
-    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        ScreenHeader(
-            title = "BIOS Manager",
-            navigationIcon = Icons.AutoMirrored.Filled.ArrowBack,
-            onNavigationClick = onBack,
-            actions = {
-                IconButton(onClick = { biosPicker.launch("*/*") }) {
-                    Icon(Icons.Default.FileOpen, contentDescription = "Import BIOS", tint = MaterialTheme.colorScheme.primary)
-                }
-            }
-        )
-
-        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-            Text(
-                text = "Required firmware files for specific systems. Place them in /Documents/Arc/system/",
-                style = MaterialTheme.typography.bodySmall,
-                color = Color.Gray,
-                modifier = Modifier.padding(bottom = 16.dp)
-            )
-
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                // Group by platform
-                val grouped = biosCheckResults.groupBy { it.requirement.platform }
-                
-                grouped.forEach { (platform, results) ->
-                    item {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
-                            )
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(platform.getColor())
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = platform.name,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = platform.getColor()
-                                    )
-                                }
-                                
-                                Spacer(modifier = Modifier.height(8.dp))
-                                
-                                results.forEach { result ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(
-                                            imageVector = when (result.status) {
-                                                BiosManager.BiosStatus.VALID -> Icons.Default.CheckCircle
-                                                BiosManager.BiosStatus.CORRUPTED -> Icons.Default.Error
-                                                BiosManager.BiosStatus.MISSING -> Icons.Default.Description
-                                            },
-                                            contentDescription = null,
-                                            tint = when (result.status) {
-                                                BiosManager.BiosStatus.VALID -> Color(0xFF4CAF50)
-                                                BiosManager.BiosStatus.CORRUPTED -> MaterialTheme.colorScheme.error
-                                                BiosManager.BiosStatus.MISSING -> Color.Gray.copy(alpha = 0.5f)
-                                            },
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                        
-                                        Spacer(modifier = Modifier.width(12.dp))
-                                        
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = result.requirement.fileName,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                            Text(
-                                                text = result.requirement.description,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color.Gray
-                                            )
-                                        }
-                                        
-                                        if (result.status == BiosManager.BiosStatus.CORRUPTED) {
-                                            Text(
-                                                text = "Invalid MD5",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.error
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun AboutLinkItem(title: String, subtitle: String, icon: ImageVector, onClick: () -> Unit) {
     Card(onClick = onClick, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1482,19 +1294,12 @@ fun SetupGuideScreen(
         }
     }
 
-    val pathLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        uri?.let {
-            try {
-                SafRomStorage.persistTreeReadPermission(context, it)
-                val new = customPaths + it.toString()
-                customPaths = new
-                prefs.edit { putStringSet(MainActivity.KEY_CUSTOM_PATHS, new); putInt(MainActivity.KEY_SCAN_MODE, 1) }
-                onScanLibrary()
-            } catch (e: Exception) {
-                Log.e("ArcStorage", "Unable to retain access to selected ROM folder", e)
-                Toast.makeText(context, "Could not keep access to that folder: ${e.message}", Toast.LENGTH_LONG).show()
-            }
-        }
+    var showSetupFolderPicker by remember { mutableStateOf(false) }
+    if (showSetupFolderPicker) RomFolderPicker(prefs, onDismiss = { showSetupFolderPicker = false }) { value ->
+        RomDirectories.replace(prefs, null, value)
+        customPaths = RomDirectories.configured(prefs).toSet()
+        showSetupFolderPicker = false
+        onScanLibrary()
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1519,7 +1324,7 @@ fun SetupGuideScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("Select where your ROMs/games are stored so Arc can detect your consoles.", textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
                     Spacer(modifier = Modifier.height(24.dp))
-                    Button(onClick = { pathLauncher.launch(null) }, modifier = Modifier.fillMaxWidth()) {
+                    Button(onClick = { showSetupFolderPicker = true }, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Default.FolderOpen, null, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(if (customPaths.isNotEmpty()) "ROM Folder Added (${customPaths.size})" else "Select ROM Folder")
@@ -1572,6 +1377,7 @@ fun SetupGuideScreen(
                                         }
                                         var count = 0
                                         matchingCores.forEach { core ->
+                                            if (CoreManager.getInstalledCores(context).any { it.removePrefix("lib").removeSuffix(".so") == core.coreId }) return@forEach
                                             downloadStatusText = "Installing ${core.displayName}..."
                                             if (CoreManager.downloadAndInstallCore(context, core)) {
                                                 count++
@@ -1607,6 +1413,7 @@ fun SetupGuideScreen(
                                         val recommended = items.filter { it.isRecommended }
                                         var count = 0
                                         recommended.forEach { core ->
+                                            if (CoreManager.getInstalledCores(context).any { it.removePrefix("lib").removeSuffix(".so") == core.coreId }) return@forEach
                                             downloadStatusText = "Installing ${core.displayName}..."
                                             if (CoreManager.downloadAndInstallCore(context, core)) {
                                                 count++
