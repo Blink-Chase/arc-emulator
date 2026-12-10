@@ -152,6 +152,7 @@ fun ArcHomeScreen(
     // Grid Cycling State (2 -> 3 -> 4)
     var recentGridSize by remember { mutableIntStateOf(prefs.getInt(MainActivity.KEY_RECENT_GRID_SIZE, 3)) }
     var discoveryGridSize by remember { mutableIntStateOf(prefs.getInt(MainActivity.KEY_DISCOVERY_GRID_SIZE, 3)) }
+    val discoverySeed = rememberSaveable { kotlin.random.Random.nextInt() }
 
     // Crash Recovery Check
     val lastCrashedCore = remember { prefs.getString(MainActivity.KEY_LAST_CRASHED_CORE, null) }
@@ -249,6 +250,8 @@ fun ArcHomeScreen(
                 }
             )
 
+            ArtworkUpdateStatus()
+
             if (showCrashRecovery) {
                 CrashRecoveryCard(
                     onDismiss = {
@@ -290,7 +293,7 @@ fun ArcHomeScreen(
 
             if (games.isNotEmpty()) {
                 SectionHeader("DISCOVER", onAction = onGoToLibrary, actionText = "${games.size} Games")
-                val discoveryGames = remember(games) { games.shuffled().take(12) }
+                val discoveryGames = remember(games, discoverySeed) { games.shuffled(kotlin.random.Random(discoverySeed)).take(12) }
                 val dRows = (discoveryGames.size + discoveryGridSize - 1) / discoveryGridSize
                 Column(modifier = Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     for (i in 0 until dRows) {
@@ -890,25 +893,7 @@ fun SettingsScreen(
                     }
                 )
             }
-            var isScraping by remember { mutableStateOf(false) }
-            var scrapeMessage by remember { mutableStateOf("Download missing game posters") }
-            SettingsItem(title = "Scrape Library", subtitle = scrapeMessage) {
-                if (isScraping) { CircularProgressIndicator(modifier = Modifier.size(24.dp)) }
-                else { Button(onClick = {
-                    scope.launch {
-                        isScraping = true
-                        val missing = games.filter { it.coverUrl.isNullOrBlank() }
-                        var count = 0
-                        missing.forEach { game ->
-                            scrapeMessage = "Scraping: ${game.name.substringBeforeLast(".")}"
-                            if (ScraperService.scrapeGame(game, gameDao, prefs.getString(MainActivity.KEY_SCREENSCRAPER_KEY, null))) { count++ }
-                        }
-                        scrapeMessage = "Finished! $count posters added."
-                        isScraping = false
-                        Toast.makeText(context, "Scraped $count covers!", Toast.LENGTH_SHORT).show()
-                    }
-                }) { Text("Start") } }
-            }
+            ArtworkSettings(gameDao)
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 0.5.dp, color = Color.Gray.copy(alpha = 0.3f))
             SettingsCategory("DEBUG & DIAGNOSTICS", Icons.Default.BugReport)
             SettingsItem(title = "Touch Debug & Visualizer", subtitle = "Visualize touch pointer events and coordinates") {
@@ -940,7 +925,7 @@ fun SettingsScreen(
             }
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 0.5.dp, color = Color.Gray.copy(alpha = 0.3f))
             SettingsCategory("SYSTEM", Icons.Default.Dns)
-            SettingsItem(title = "Nuclear Log Filtering", subtitle = "Collapse and hide system noise logs") {
+            SettingsItem(title = "Filter Routine Framework Logs", subtitle = "Hide known Android and Samsung chatter in Arc’s log viewer") {
                 Switch(
                     checked = nuclearLogging, 
                     onCheckedChange = { 
@@ -949,6 +934,14 @@ fun SettingsScreen(
                         LogManager.setNuclearMode(it)
                     }
                 )
+            }
+            var advancedArtwork by remember { mutableStateOf(prefs.getBoolean("advanced_artwork_diagnostics", false)) }
+            SettingsItem(title = "Advanced Artwork Diagnostics", subtitle = "Include bounded match, provider, and image-loading details") {
+                Switch(checked = advancedArtwork, onCheckedChange = { enabled ->
+                    advancedArtwork = enabled
+                    ArtworkTrace.advanced = enabled
+                    prefs.edit { putBoolean("advanced_artwork_diagnostics", enabled) }
+                })
             }
             SettingsItem(title = "Core Downloader", subtitle = "Download or update online emulator cores") { 
                 Button(onClick = onGoToCoreManagement) { 

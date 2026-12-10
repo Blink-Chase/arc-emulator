@@ -108,10 +108,7 @@ object NovaMigrator {
 
                         val existingGame = gameDao.getGameByPath(path)
                         if (existingGame != null) {
-                            gameDao.updateGame(existingGame.copy(
-                                lastPlayed = if (lastPlayed > 0) lastPlayed else existingGame.lastPlayed,
-                                isFavorite = isFavorite || existingGame.isFavorite
-                            ))
+                            gameDao.mergeImportedGameHistory(existingGame.id, lastPlayed, isFavorite)
                         } else {
                             gamesToInsert.add(GameFile(
                                 name = name,

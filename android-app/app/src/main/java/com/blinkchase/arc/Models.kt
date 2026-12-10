@@ -103,8 +103,13 @@ data class GameFile(
     val isFavorite: Boolean = false,
     val coverUrl: String? = null,
     val thumbnailUrl: String? = null,
-    val description: String? = null
-)
+    val description: String? = null,
+    val artworkProvider: String? = null,
+    val artworkSourceUrl: String? = null,
+    val artworkType: String? = null
+) {
+    @androidx.room.Ignore var verifiedScanPlatform: Platform? = null
+}
 
 @Entity(tableName = "controller_profiles", primaryKeys = ["deviceName", "platform", "gamePath"])
 data class ControllerProfile(

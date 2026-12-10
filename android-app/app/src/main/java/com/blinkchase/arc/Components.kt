@@ -1,12 +1,13 @@
 package com.blinkchase.arc
 
+import android.os.Environment
+
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.graphics.BitmapFactory
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.os.Environment
 import android.view.SurfaceView
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -51,9 +52,59 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
+
+@Composable
+private fun rememberLibraryArtwork(game: GameFile): Any? {
+    val context = LocalContext.current
+    val reference = game.artworkReference()
+    var revision by remember(game.id, game.path) { mutableIntStateOf(0) }
+    LaunchedEffect(game.id, game.path) {
+        ScraperService.imageCommits.collect { if (it == game.id) revision++ }
+    }
+    val provider = game.artworkProvider
+    val sourceUrl = game.artworkSourceUrl
+    val mediaType = game.artworkType
+    var selected by remember(game.path, reference, game.name, game.platform, provider, sourceUrl, mediaType) {
+        mutableStateOf<String?>(null)
+    }
+    LaunchedEffect(game.path, reference, game.name, game.platform, provider, sourceUrl, mediaType, revision) {
+        selected = withContext(Dispatchers.IO) {
+            val allowedReference = reference.takeIf { game.coverIssue() == null }
+            val local = localFile(allowedReference)
+            when {
+                local?.isFile == true && !sharedGenericArtwork(game, local) -> local.absolutePath
+                allowedReference?.startsWith("content://") == true -> allowedReference
+                else -> publicLibraryArtwork(game).firstOrNull { it.isFile }?.absolutePath
+                    ?: allowedReference?.takeIf { it.startsWith("https://", true) }
+            }
+        }
+    }
+    var failed by remember(game.id, selected, revision) { mutableStateOf(false) }
+    val request = remember(context, game.id, selected, revision) {
+        val source = selected ?: return@remember null
+        // The scraper owns network requests. Coil may render a previous disk-cache hit while migration runs.
+        ImageRequest.Builder(context).data(source).networkCachePolicy(CachePolicy.DISABLED)
+            .apply {
+                // An integrity repair can replace the file with the same content-addressed name.
+                if (revision > 0 && source.startsWith('/')) memoryCacheKey("$source#artwork-$revision")
+            }
+            .listener(
+                onSuccess = { _, result -> ArtworkTrace.image(game.id, source, true, result.dataSource.name) },
+                onError = { _, result ->
+                    ArtworkTrace.image(game.id, source, false, result.throwable.javaClass.simpleName)
+                    failed = true
+                }
+            ).build()
+    }
+    return request.takeUnless { failed }
+}
 
 @Composable
 fun PlatformBadge(platform: Platform) {
@@ -334,28 +385,10 @@ fun GameListItem(
             ) {
                 // ... existing Row content ...
                 Box(modifier = Modifier.size(48.dp)) {
-                    val coversDir = remember { 
-                        val documentsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
-                        File(File(documentsDir, "Arc"), "Covers")
-                    }
-                    val coverFile = remember(game.name) {
-                        val baseName = game.name.substringBeforeLast(".")
-                        val extensions = listOf(".png", ".jpg", ".jpeg")
-                        extensions.map { File(coversDir, "$baseName$it") }.find { it.exists() }
-                    }
-
-                    if (game.coverUrl != null) {
+                    val imageSource = rememberLibraryArtwork(game)
+                    if (imageSource != null) {
                         AsyncImage(
-                            model = game.coverUrl,
-                            contentDescription = game.name,
-                            modifier = Modifier.fillMaxSize().border(1.dp, Color.Gray,
-                                RoundedCornerShape(4.dp)
-                            ),
-                            contentScale = ContentScale.Crop
-                        )
-                    } else if (coverFile != null) {
-                        AsyncImage(
-                            model = coverFile,
+                            model = imageSource,
                             contentDescription = game.name,
                             modifier = Modifier.fillMaxSize().border(1.dp, Color.Gray, RoundedCornerShape(4.dp)),
                             contentScale = ContentScale.Crop
@@ -632,7 +665,7 @@ fun GameThumbnailItem(
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.05f))
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            val imageSource = if (!game.coverUrl.isNullOrBlank()) game.coverUrl else game.thumbnailUrl
+            val imageSource = rememberLibraryArtwork(game)
 
             if (imageSource != null) {
                 AsyncImage(
@@ -690,18 +723,7 @@ fun GameGridItem(
         Box {
             Column {
                 Box(modifier = Modifier.aspectRatio(0.66f).fillMaxWidth()) {
-                    // ... existing image loading ...
-                    val coversDir = remember { 
-                        val documentsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
-                        File(File(documentsDir, "Arc"), "Covers")
-                    }
-                    val coverFile = remember(game.name) {
-                        val baseName = game.name.substringBeforeLast(".")
-                        val extensions = listOf(".png", ".jpg", ".jpeg")
-                        extensions.map { File(coversDir, "$baseName$it") }.find { it.exists() }
-                    }
-
-                    val imageSource = game.coverUrl ?: coverFile
+                    val imageSource = rememberLibraryArtwork(game)
 
                     if (imageSource != null) {
                         AsyncImage(
@@ -802,18 +824,7 @@ fun GamePosterItem(
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.05f))
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // ... existing image loading ...
-            val coversDir = remember { 
-                val documentsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
-                File(File(documentsDir, "Arc"), "Covers")
-            }
-            val coverFile = remember(game.name) {
-                val baseName = game.name.substringBeforeLast(".")
-                val extensions = listOf(".png", ".jpg", ".jpeg")
-                extensions.map { File(coversDir, "$baseName$it") }.find { it.exists() }
-            }
-
-            val imageSource = game.coverUrl ?: coverFile
+            val imageSource = rememberLibraryArtwork(game)
 
             if (imageSource != null) {
                 AsyncImage(

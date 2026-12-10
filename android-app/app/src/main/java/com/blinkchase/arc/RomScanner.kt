@@ -11,7 +11,7 @@ object RomScanner {
         "d80", "d81", "d82", "d8z", "dms", "fdi", "g41", "g4z", "g64", "g6z", "gb", "gba", "gbc", "gcm", "gc", "gen", "gdi", "hdf",
         "ipf", "iso", "lha", "lnx", "m3u", "md", "n64", "nds", "nib", "p00", "pbp", "pce",
         "prg", "rvz", "sfc", "sgx", "smc", "smd", "ss", "t64", "tap", "v64", "wbfs", "wii",
-        "ws", "wsc", "z64", "zip"
+        "ws", "wsc", "z64", "zip", "32x", "img"
     )
 
     private val masterFileExtensions = setOf(
@@ -139,7 +139,6 @@ object RomScanner {
 
     fun scan(directory: File, recursive: Boolean = true): List<GameFile> {
         val games = mutableListOf<GameFile>()
-        Log.d("ArcScanner", "Scanning directory: ${directory.absolutePath}")
 
         if (directory.exists() && directory.isDirectory) {
             // Group files by parent directory to handle multi-disc/multi-track sets as units
@@ -157,7 +156,9 @@ object RomScanner {
                     val folderGames = folderFiles.filter { it.name in selectedNames }
 
                     folderGames.forEach { file ->
-                        val platform = detectConsolePlatform(file)
+                        var verified: Platform? = null
+                        val platform = detectConsolePlatform(file.name, file.absolutePath, file.length(), file,
+                            verified = { verified = it })
 
                         if (platform != Platform.UNKNOWN) {
                             var gameName = file.name.substringBeforeLast('.')
@@ -165,8 +166,8 @@ object RomScanner {
                                 gameName = gameName.replace(Regex("(?i)\\s*\\((Disc|Disk|Track|Part)\\s*\\d+.*?\\)|\\s*\\[(Disc|Disk|Track|Part)\\s*\\d+.*?]|\\s*disk\\s*\\d+", RegexOption.IGNORE_CASE), "").trim()
                             }
                             if (gameName.isNotEmpty() && !gameName.equals("disk", true)) {
-                                Log.d("ArcScanner", "Found Game: $gameName ($platform)")
-                                games.add(GameFile(name = gameName, path = file.absolutePath, platform = platform))
+                                games.add(GameFile(name = gameName, path = file.absolutePath, platform = platform)
+                                    .apply { verifiedScanPlatform = verified })
                             }
                         }
                     }
@@ -187,4 +188,18 @@ object RomScanner {
         // Deduplicate games by normalized title and platform to prevent multi-extension / region duplicates (.n64 and .z64, Pokemon Blue variants, etc.)
         return deduplicate(games)
     }
+}
+
+internal fun GameFile.reconcileScannedGame(scanned: GameFile): GameFile {
+    // Preserve the launch path and save-state basename when correcting the old generic Sega rule.
+    val segaCorrection = platform == Platform.GENESIS && scanned.platform == Platform.SATURN
+    val commodoreCorrection = platform == Platform.AMIGA && scanned.platform == Platform.C64 &&
+        scanned.verifiedScanPlatform == Platform.C64 && (name.equals("Bubble Burst (USA, Europe)", true) ||
+        name.equals("LASTNINJA", true))
+    if (segaCorrection || commodoreCorrection) {
+        return copy(platform = scanned.platform,
+            artworkProvider = if (hasAutomaticArtwork()) obsoleteArtworkProvider else artworkProvider)
+    }
+    if (platform != scanned.platform) return this
+    return copy(path = scanned.path, name = scanned.name)
 }

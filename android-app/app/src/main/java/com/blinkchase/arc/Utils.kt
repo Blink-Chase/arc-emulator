@@ -361,7 +361,11 @@ internal fun detectConsolePlatform(
     fileName: String,
     filePath: String,
     fileSize: Long,
-    archiveFile: File? = null
+    archiveFile: File? = null,
+    open: () -> java.io.InputStream? = { archiveFile?.takeIf(File::isFile)?.inputStream() },
+    openSibling: (String) -> java.io.InputStream? = { name ->
+        archiveFile?.parentFile?.listFiles()?.firstOrNull { it.name.equals(name, true) && it.isFile }?.inputStream()
+    }, verified: (Platform) -> Unit = {}
 ): Platform {
     val name = fileName.lowercase()
     val ext = fileName.substringAfterLast('.', "").lowercase()
@@ -370,16 +374,22 @@ internal fun detectConsolePlatform(
     val isPs2 = Regex("(?i)(?:ps2|playstation[\\s_-]*2)").containsMatchIn("$name $path")
 
     val nonGameExtensions = setOf("info", "txt", "nfo", "db", "ini", "jpg", "png")
-    val hasAmigaDir = normalizedPath.split('/').any { it.contains(Regex("(?i)(^|[^a-z0-9])(amiga|commodore)([^a-z0-9]|$)")) }
+    val hasAmigaDir = normalizedPath.split('/').any { it.contains(Regex("(?i)(^|[^a-z0-9])amiga([^a-z0-9]|$)")) }
     val cleanNameForMatch = name.replace(Regex("[^a-z0-9]"), "")
-    if ((hasAmigaDir && ext !in nonGameExtensions) || cleanNameForMatch.contains("afterburner88", true)) {
+    val media = localRomMetadata(fileName, fileSize, archiveFile, open)
+    if (media.ambiguous) return Platform.UNKNOWN
+    media.platform?.let { verified(it); return it }
+    if (cleanNameForMatch.contains("afterburner88", true)) {
         return Platform.AMIGA
     }
 
-    val isGenesisDirectory = normalizedPath.split('/').any { it.contains(Regex("(?i)(^|[^a-z0-9])(genesis|megadrive|sega)([^a-z0-9]|$)")) }
-    if (isGenesisDirectory && ext !in nonGameExtensions) {
-        return Platform.GENESIS
+    detectSegaMedia(fileName, filePath, open, openSibling)?.let { return it }
+    if (ext == "zip") {
+        val archived = if (archiveFile != null) detectArchiveMember(archiveFile, filePath)
+            else detectStreamingArchive(open, filePath)
+        archived?.let { return it }
     }
+    if (hasAmigaDir && ext in setOf("zip", "bin", "img", "chd", "cue", "iso", "m3u")) return Platform.AMIGA
 
     val isC64Directory = normalizedPath.split('/').any { it.contains(Regex("(?i)(^|[^a-z0-9])(c64|commodore\\s*64|commodore64)([^a-z0-9]|$)")) }
     if ((isC64Directory && ext !in nonGameExtensions) || cleanNameForMatch.contains("bombfusion", true)) {
@@ -387,7 +397,7 @@ internal fun detectConsolePlatform(
     }
 
     if (ext == "wbfs" || ext == "wii") return Platform.WII
-    if (ext == "gcm" || ext == "gc") return Platform.GAMECUBE
+    if (ext == "gcm" || ext == "gc" || ext == "rvz") return Platform.GAMECUBE
     if (ext == "nds") return Platform.DS
     if (ext == "gba") return Platform.GBA
     if (ext == "gb") return Platform.GB
@@ -435,17 +445,12 @@ internal fun detectConsolePlatform(
                         "a78" -> Platform.ATARI_7800
                         "lnx" -> Platform.LYNX
                         "d64", "d71", "d81", "g64", "nib", "p00", "prg", "t64", "tap" -> Platform.C64
-                        "cue", "chd", "pbp", "iso" -> when {
-                            entryName.contains("ps2", true) -> Platform.PS2
-                            entryName.contains("saturn", true) -> Platform.SATURN
-                            else -> Platform.PS1
-                        }
+                        "pbp" -> Platform.PS1
                         else -> Platform.UNKNOWN
                     }
                     if (entryPlatform != Platform.UNKNOWN) entryPlatforms.add(entryPlatform)
                 }
-                entryPlatforms.groupingBy { it }.eachCount()
-                    .maxByOrNull { it.value }?.key?.let { return it }
+                entryPlatforms.distinct().singleOrNull()?.let { return it }
             }
         } catch (_: Exception) {
             // Use folder hints for unreadable or content-ambiguous archives.
@@ -453,6 +458,9 @@ internal fun detectConsolePlatform(
     }
 
     val pathParts = normalizedPath.split('/')
+    platformFolder(filePath)?.let { folder ->
+        if (ext in setOf("zip", "m3u", "cue", "iso", "bin", "img")) return folder
+    }
     if (pathParts.any {
             it.contains(Regex("(?i)(^|[^a-z0-9])(?:atari[\\s_-]*)?lynx([^a-z0-9]|$)"))
         }) {
@@ -514,11 +522,7 @@ internal fun detectConsolePlatform(
             else if (name.contains("saturn", true) || path.contains("saturn", true)) Platform.SATURN
             else Platform.PS1
         }
-        ext == "bin" -> {
-            if (isPs2) Platform.PS2
-            else if (name.contains("saturn", true) || path.contains("saturn", true)) Platform.SATURN
-            else Platform.PS1
-        }
+        ext == "bin" || ext == "img" -> if (isPs2) Platform.PS2 else Platform.UNKNOWN
         name.contains(".iso", true) || ext == "iso" -> {
             if (name.contains("gc", true) || name.contains("gamecube", true)) Platform.GAMECUBE
             else if (isPs2) Platform.PS2

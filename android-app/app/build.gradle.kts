@@ -72,8 +72,11 @@ dependencies {
     implementation(libs.androidx.concurrent.futures)
     implementation(libs.androidx.navigation.compose)
     implementation(libs.coil.compose)
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.code.gson:gson:2.11.0")
 
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20230618")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

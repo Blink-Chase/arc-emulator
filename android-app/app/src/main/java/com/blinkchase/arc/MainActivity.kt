@@ -90,7 +90,6 @@ class MainActivity : ComponentActivity() {
         const val KEY_TOUR_COMPLETE = "tour_complete"
         const val KEY_LIBRARY_VIEW_STYLE = "library_view_style"
         const val KEY_SEARCH_GROUPING = "search_grouping"
-        const val KEY_SCREENSCRAPER_KEY = "screenscraper_key"
         const val KEY_SHOW_FPS = "show_fps"
         const val KEY_NUCLEAR_LOGGING = "nuclear_logging"
         const val KEY_PS2_VULKAN = "ps2_vulkan_renderer"
@@ -398,6 +397,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun pauseGame() = synchronized(audioLifecycleLock) {
+        if (isAudioRunning || wasPlaying) Diagnostics.launchLog("GameScreen", "state=PAUSING")
         nativePauseGame()
         stopAudioThread()
         wasPlaying = false
@@ -439,7 +439,15 @@ class MainActivity : ComponentActivity() {
                     audioErrorCount++
                 }
             }
-            try { audioTrack?.play() } catch (e: Exception) {
+            try {
+                audioTrack?.let { track ->
+                    val alreadyPlaying = track.playState == android.media.AudioTrack.PLAYSTATE_PLAYING
+                    track.play()
+                    if (!alreadyPlaying && track.playState == android.media.AudioTrack.PLAYSTATE_PLAYING) {
+                        Diagnostics.launchLog("ArcAudio", "output=STARTED rate=${track.sampleRate} bufferFrames=${track.bufferSizeInFrames}")
+                    }
+                }
+            } catch (e: Exception) {
                 resetAudio()
             }
         }
@@ -481,13 +489,16 @@ class MainActivity : ComponentActivity() {
 
         val savesDir = File(storageDir, "saves").also { it.mkdirs() }
         val systemDir = File(storageDir, "system").also { it.mkdirs() }
-        Log.d("Arc", "Initializing Native Paths: System=${systemDir.absolutePath} Save=${savesDir.absolutePath}")
+        Log.i("Arc", "nativeFrontend=LOADED configuringSystemAndSaveDirectories=true")
         setSystemDirectories(systemDir.absolutePath, savesDir.absolutePath)
 
         // Initialize Smart Log Management
         LogManager.setNuclearMode(getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_NUCLEAR_LOGGING, true))
         nativeSetVulkanRequested(getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(KEY_PS2_VULKAN, true))
         LogManager.startObserving(this)
+        ArtworkTrace.advanced = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean("advanced_artwork_diagnostics", false)
+        ScraperService.startAutomatic(applicationContext, database.gameDao())
+        Log.i("ArcLibrary", "databaseReady=true artworkObserver=REGISTERED")
         
         // The Application installs one process-wide handler before native loading.
         updateNativeActivity()
@@ -674,43 +685,7 @@ class MainActivity : ComponentActivity() {
                         // Aggressive duplicate check for manual import
                         if (fileName.contains(Regex("(Track|Part|Data|Audio|Disc|Disk|Side)\\s*([2-9]|0[2-9]|\\d{2,})", RegexOption.IGNORE_CASE))) return@forEach
 
-                        // Platform detection logic based on filename
-                        val platform = when {
-                            fileName.endsWith(".a26", true) -> Platform.ATARI
-                            fileName.endsWith(".a78", true) -> Platform.ATARI_7800
-                            fileName.endsWith(".lnx", true) -> Platform.LYNX
-                            fileName.endsWith(".pce", true) || fileName.endsWith(".sgx", true) -> Platform.TURBOGRAFX
-                            fileName.endsWith(".ws", true) || fileName.endsWith(".wsc", true) -> Platform.WONDERSWAN
-                            fileName.endsWith(".sfc", true) || fileName.endsWith(".smc", true) -> Platform.SNES
-                            fileName.endsWith(".gba", true) -> Platform.GBA
-                            fileName.endsWith(".gb", true) -> Platform.GB
-                            fileName.endsWith(".gbc", true) -> Platform.GBC
-                            fileName.endsWith(".md", true) || fileName.endsWith(".gen", true) || fileName.endsWith(".smd", true) -> Platform.GENESIS
-                            fileName.endsWith(".n64", true) || fileName.endsWith(".z64", true) || fileName.endsWith(".v64", true) -> Platform.N64
-                            fileName.endsWith(".nds", true) -> Platform.DS
-                            fileName.endsWith(".chd", true) || fileName.endsWith(".cue", true) || fileName.endsWith(".m3u", true) || fileName.endsWith(".pbp", true) -> {
-                                when {
-                                    fileName.contains("PS2", true) || fileName.contains("PlayStation 2", true) -> Platform.PS2
-                                    fileName.contains("Saturn", true) -> Platform.SATURN
-                                    else -> Platform.PS1
-                                }
-                            }
-                            fileName.endsWith(".gcm", true) || fileName.endsWith(".rvz", true) || fileName.endsWith(".gc", true) -> Platform.GAMECUBE
-                            fileName.endsWith(".wbfs", true) || fileName.endsWith(".wii", true) -> Platform.WII
-                            fileName.endsWith(".iso", true) -> {
-                                val fileObj = File(path)
-                                val fileSize = if (fileObj.exists()) fileObj.length() else 0L
-                                when {
-                                    fileName.contains("GC", true) || fileName.contains("GameCube", true) -> Platform.GAMECUBE
-                                    fileName.contains("Wii", true) || fileSize > 3_000_000_000L -> Platform.WII
-                                    fileSize in 1_300_000_000L..1_600_000_000L -> Platform.GAMECUBE
-                                    fileName.contains("Saturn", true) -> Platform.SATURN
-                                    else -> Platform.PS2
-                                }
-                            }
-                            fileName.endsWith(".ss", true) || (fileName.endsWith(".bin", true) && fileName.contains("Saturn", true)) -> Platform.SATURN
-                            else -> Platform.UNKNOWN
-                        }
+                        val platform = SafRomStorage.detectImportedPlatform(context, uri, fileName)
                         
                         if (platform != Platform.UNKNOWN) {
                             importedGames.add(GameFile(name = fileName, path = path, platform = platform))
@@ -735,18 +710,17 @@ class MainActivity : ComponentActivity() {
         fun scanLayouts(): List<String> = layoutsDir.listFiles()?.filter { it.extension == "layout" }?.map { it.nameWithoutExtension } ?: emptyList()
 
         var isScanning by remember { mutableStateOf(false) }
-        var scanSignal by remember { mutableIntStateOf(0) }
 
-        fun performScan() {
+        fun performScan(userRequested: Boolean = true) {
             if (isScanning) return
             isScanning = true
             scope.launch(Dispatchers.IO) {
-                Log.d("Arc", "SCAN: Starting ROM scan...")
+                val began = android.os.SystemClock.elapsedRealtime()
                 
                 // A rescan must not delete entries when a provider, volume or permission is unavailable.
                 val pathsToScan = RomDirectories.configured(prefs)
                 val recursive = prefs.getBoolean(RomDirectories.RECURSIVE, true)
-                Log.d("Arc", "SCAN: Scanning ${pathsToScan.size} paths")
+                Log.i("ArcLibrary", "scan=START folders=${pathsToScan.size} userRequested=$userRequested recursive=$recursive")
                 val allGames = mutableListOf<GameFile>()
                 pathsToScan.forEach { path ->
                     if (path.startsWith("content://")) {
@@ -779,6 +753,10 @@ class MainActivity : ComponentActivity() {
                 }
                 Log.d("Arc", "SCAN: Total games found: ${allGames.size}")
                 val deduplicatedGames = RomScanner.deduplicate(allGames)
+                var added = 0
+                var updatedCount = 0
+                var unchanged = 0
+                var corrected = 0
 
                 database.withTransaction {
                     val currentExisting = gameDao.getAllGamesSnapshot()
@@ -792,8 +770,10 @@ class MainActivity : ComponentActivity() {
                         } else {
                             val keep = if (existing.isFavorite && !existingBest.isFavorite) existing else existingBest
                             val drop = if (keep.id == existing.id) existingBest else existing
+                            val merged = keep.withPreferredArtwork(drop)
+                            if (merged != keep) gameDao.updateGame(merged)
                             gameDao.deleteGame(drop)
-                            seenCanonicalPaths[canonical] = keep
+                            seenCanonicalPaths[canonical] = merged
                         }
                     }
 
@@ -815,26 +795,31 @@ class MainActivity : ComponentActivity() {
                             }
 
                             // Then update the best record to the new scanned path
-                            val updated = best.copy(
-                                path = scannedGame.path,
-                                name = scannedGame.name,
-                                platform = scannedGame.platform
-                            )
-                            gameDao.updateGame(updated)
+                            val merged = sameFileMatches.fold(best) { keeper, candidate -> keeper.withPreferredArtwork(candidate) }
+                            val updated = merged.reconcileScannedGame(scannedGame)
+                            if (updated.platform != merged.platform) {
+                                corrected++
+                                Log.i("ArcPlatform", "game=${artworkLogName(merged.name)} previous=${merged.platform} " +
+                                    "detected=${updated.platform} gameIdPreserved=true")
+                            }
+                            if (updated != best) { gameDao.updateGame(updated); updatedCount++ } else unchanged++
                         } else {
                             val exactMatch = gameDao.getGameByPath(scannedGame.path)
                             if (exactMatch == null) {
                                 gameDao.insertGames(listOf(scannedGame))
+                                added++
                             }
                         }
                     }
                 }
 
                 val totalGamesInLibrary = gameDao.getGameCount()
+                Log.i("ArcLibrary", "scan=COMPLETE found=${allGames.size} added=$added updated=$updatedCount " +
+                    "unchanged=$unchanged corrected=$corrected library=$totalGamesInLibrary elapsedMs=${android.os.SystemClock.elapsedRealtime() - began}")
 
                 withContext(Dispatchers.Main) {
                     isScanning = false
-                    scanSignal++
+                    ScraperService.requestUpdate(if (userRequested) ArtworkTrigger.REFRESH else ArtworkTrigger.LIBRARY)
                     Toast.makeText(context, "Library Scan Complete: $totalGamesInLibrary games found", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -867,7 +852,8 @@ class MainActivity : ComponentActivity() {
             withContext(Dispatchers.Main) {
                 android.widget.Toast.makeText(context, "Found ${installedCores.size} cores ($copiedCount imported), ${installedLayouts.size} layouts", android.widget.Toast.LENGTH_LONG).show()
             }
-            performScan()
+            Log.i("ArcCore", "discovery=COMPLETE installed=${scanCores().size} imported=$copiedCount")
+            performScan(userRequested = false)
         }
 
 
@@ -966,7 +952,7 @@ class MainActivity : ComponentActivity() {
             setControllerType(0, retroType) 
 
             scope.launch(Dispatchers.IO) {
-                gameDao.updateGame(game.copy(lastPlayed = System.currentTimeMillis()))
+                gameDao.setLastPlayed(game.id, System.currentTimeMillis())
             }
             activeGamePath = game.path
             activeGameName = game.name
@@ -1118,27 +1104,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
         ) { innerPadding ->
-            // Background scraper triggers on scan completion and avoids games with art
-            LaunchedEffect(scanSignal) {
-                if (gameList.isNotEmpty()) {
-                    val toScrape = gameList.filter { it.coverUrl.isNullOrBlank() }
-                    if (toScrape.isNotEmpty()) {
-                        Log.d("Arc", "SCRAPER: Starting background pass for ${toScrape.size} games")
-                        toScrape.forEach { game ->
-                            // Triple check to prevent redundant scraping during high-frequency UI updates
-                            if (game.coverUrl.isNullOrBlank()) {
-                                ScraperService.scrapeGame(
-                                    game,
-                                    gameDao,
-                                    prefs.getString(KEY_SCREENSCRAPER_KEY, null)
-                                )
-                                delay(2000) // Increase delay to respect rate limits and reduce CPU usage
-                            }
-                        }
-                    }
-                }
-            }
-
             Box(modifier = Modifier.fillMaxSize()) {
                 val layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current
                 Row(
@@ -1194,7 +1159,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onToggleFavorite = { game ->
                                     scope.launch(Dispatchers.IO) {
-                                        gameDao.updateGame(game.copy(isFavorite = !game.isFavorite))
+                                        gameDao.setFavorite(game.id, !game.isFavorite)
                                     }
                                 },
                                 onGoToLibrary = { navController.navigate(Screen.LIBRARY.name) },
@@ -1202,38 +1167,6 @@ class MainActivity : ComponentActivity() {
                                 onHideGame = setGameHidden
                             )
 
-                            // Handle initial scrape if requested from setup
-                            // Use Unit as key so it only runs once per app launch/navigation to Home
-                            LaunchedEffect(Unit) {
-                                if (prefs.getBoolean("pending_initial_scrape", false)) {
-                                    prefs.edit { putBoolean("pending_initial_scrape", false) }
-                                    scope.launch {
-                                        Toast.makeText(context, "Initial Scrape Started in background...", Toast.LENGTH_SHORT).show()
-                                        
-                                        // Keep scraping as long as there are unscraped games
-                                        // This handles games being added by the scanner in real-time
-                                        var hasUnscraped = true
-                                        val attempted = mutableSetOf<String>()
-                                        while(hasUnscraped) {
-                                            val toScrape = gameList.filter { it.coverUrl.isNullOrBlank() && it.path !in attempted }
-                                            if (toScrape.isEmpty()) {
-                                                if (!isScanning) {
-                                                    hasUnscraped = false // Truly done
-                                                } else {
-                                                    delay(2000) // Wait for scanner to find more
-                                                }
-                                            } else {
-                                                toScrape.forEach { game ->
-                                                    attempted.add(game.path)
-                                                    ScraperService.scrapeGame(game, gameDao, prefs.getString(KEY_SCREENSCRAPER_KEY, null))
-                                                    delay(2000)
-                                                }
-                                            }
-                                        }
-                                        Toast.makeText(context, "Initial Scrape Complete!", Toast.LENGTH_LONG).show()
-                                    }
-                                }
-                            }
                         }
                         composable(Screen.LIBRARY.name) {
                             LibraryScreen(
@@ -1244,7 +1177,7 @@ class MainActivity : ComponentActivity() {
                                 prefs = prefs,
                                 onToggleFavorite = { game ->
                                     scope.launch(Dispatchers.IO) {
-                                        gameDao.updateGame(game.copy(isFavorite = !game.isFavorite))
+                                        gameDao.setFavorite(game.id, !game.isFavorite)
                                     }
                                 },
                                 onGameSelected = { game ->
@@ -1257,13 +1190,9 @@ class MainActivity : ComponentActivity() {
                                     navController.navigate(Screen.GAME.name)
                                 },
                                 onRefreshMetadata = { game ->
-                                    scope.launch(Dispatchers.IO) {
-                                        ScraperService.scrapeGame(
-                                            game,
-                                            gameDao,
-                                            prefs.getString(KEY_SCREENSCRAPER_KEY, null),
-                                            force = true
-                                        )
+                                    scope.launch {
+                                        val result = ScraperService.scrapeGame(context, game, gameDao, force = true)
+                                        Toast.makeText(context, result.message(), Toast.LENGTH_LONG).show()
                                     }
                                 },
                                 onRefresh = { performScan() },
@@ -1298,7 +1227,7 @@ class MainActivity : ComponentActivity() {
                                 prefs = prefs,
                                 onToggleFavorite = { game ->
                                     scope.launch(Dispatchers.IO) {
-                                        gameDao.updateGame(game.copy(isFavorite = !game.isFavorite))
+                                        gameDao.setFavorite(game.id, !game.isFavorite)
                                     }
                                 },
                                 onGameSelected = { game ->

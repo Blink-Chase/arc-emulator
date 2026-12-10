@@ -73,7 +73,7 @@ object SafRomStorage {
                         continue
                     }
 
-                    if (!RomScanner.isScannableName(name)) continue
+                    if (!RomScanner.isScannableName(name) && !name.endsWith(".nfo", true)) continue
                     val size = if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) cursor.getLong(sizeColumn) else -1L
                     val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
                     filesByParent.getOrPut(parentId) { mutableListOf() }
@@ -83,26 +83,17 @@ object SafRomStorage {
         }
 
         return filesByParent.values.flatMap { siblings ->
-            val primaryNames = RomScanner.selectPrimaryFileNames(siblings.map { it.name })
-            siblings.filter { it.name in primaryNames }
-        }
-            .filterNot { diskNumber.containsMatchIn(it.name) }
-            .mapNotNull { document ->
-                val archiveFile = if (document.name.substringAfterLast('.', "").equals("zip", true)) {
-                    try {
-                        stageUri(context, document.uri)
-                    } catch (e: IOException) {
-                        Log.w(TAG, "Unable to inspect ZIP from SAF: ${document.name}", e)
-                        null
-                    }
-                } else {
-                    null
-                }
+            val primaryNames = RomScanner.selectPrimaryFileNames(siblings.map { it.name }.filter(RomScanner::isScannableName))
+            siblings.filter { it.name in primaryNames && !diskNumber.containsMatchIn(it.name) }.mapNotNull { document ->
+                var verified: Platform? = null
                 val platform = detectConsolePlatform(
                     document.name,
-                    document.relativePath,
+                    "$rootId/${document.relativePath}",
                     document.size,
-                    archiveFile
+                    open = { resolver.openInputStream(document.uri) },
+                    openSibling = { name ->
+                        siblings.firstOrNull { it.name.equals(name, true) }?.let { resolver.openInputStream(it.uri) }
+                    }, verified = { verified = it }
                 )
                 if (platform == Platform.UNKNOWN) {
                     null
@@ -111,9 +102,29 @@ object SafRomStorage {
                         name = document.name.substringBeforeLast('.'),
                         path = document.uri.toString(),
                         platform = platform
-                    )
+                    ).apply { verifiedScanPlatform = verified }
                 }
             }
+        }
+    }
+
+    internal fun detectImportedPlatform(context: Context, uri: Uri, name: String): Platform {
+        val resolver = context.contentResolver
+        val direct = RomScanner.resolveToCanonicalPathStatic(uri.toString())?.let(::File)?.takeIf(File::isFile)
+        if (direct != null) return detectConsolePlatform(direct)
+        val size = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+                if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else -1L
+            }
+        }.getOrNull() ?: -1L
+        val documentId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+        val hint = documentId?.substringAfter(':', documentId) ?: name
+        return detectConsolePlatform(name, hint, size, open = { resolver.openInputStream(uri) }, openSibling = { file ->
+            if (documentId != null && DocumentsContract.isTreeUri(uri) && '/' in documentId) {
+                val sibling = DocumentsContract.buildDocumentUriUsingTree(uri, documentId.substringBeforeLast('/') + "/$file")
+                resolver.openInputStream(sibling)
+            } else null
+        })
     }
 
     fun validateZipIntegrity(file: File): Boolean {
