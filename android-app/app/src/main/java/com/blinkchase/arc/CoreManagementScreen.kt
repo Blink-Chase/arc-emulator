@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
@@ -261,37 +262,34 @@ fun CoreManagementScreen(onBack: () -> Unit) {
 
 @Composable
 fun XMBBackground() {
-    val infiniteTransition = rememberInfiniteTransition()
-    val waveOffset by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(15000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        )
+    val wave = rememberInfiniteTransition(label = "XMB background").animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(15000, easing = LinearEasing)), label = "Wave phase"
     )
-
-    Canvas(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).drawWithCache {
         val width = size.width
         val height = size.height
-        
-        val color1 = Color(0xFF1A237E).copy(alpha = 0.12f) // Deep Blue
-        val color2 = Color(0xFF0D47A1).copy(alpha = 0.08f)  // Navy
-        
-        for (i in 0..2) {
-            val path = Path().apply {
-                moveTo(0f, height * (0.4f + i * 0.12f))
-                for (x in 0..width.toInt() step 15) {
-                    val variation = sin((x / 180f + waveOffset * 2 * Math.PI + i * 0.7f).toFloat()) * 40f
-                    lineTo(x.toFloat(), height * (0.5f + i * 0.08f) + variation)
+        val brush = Brush.verticalGradient(listOf(Color(0xFF1A237E).copy(alpha = 0.12f),
+            Color(0xFF0D47A1).copy(alpha = 0.08f), Color.Transparent))
+        val paths = List(3) { Path() }
+        onDrawBehind {
+            val phase = wave.value * (2 * Math.PI).toFloat()
+            paths.forEachIndexed { i, path ->
+                with(path) {
+                    reset()
+                    moveTo(0f, height * (0.4f + i * 0.12f))
+                    for (x in 0..width.toInt() step 15) {
+                        val variation = sin(x / 180f + phase + i * 0.7f) * 40f
+                        lineTo(x.toFloat(), height * (0.5f + i * 0.08f) + variation)
+                    }
+                    lineTo(width, height)
+                    lineTo(0f, height)
+                    close()
                 }
-                lineTo(width, height)
-                lineTo(0f, height)
-                close()
+                drawPath(path, brush)
             }
-            drawPath(path, Brush.verticalGradient(listOf(color1, color2, Color.Transparent)))
         }
-    }
+    })
 }
 
 @Composable

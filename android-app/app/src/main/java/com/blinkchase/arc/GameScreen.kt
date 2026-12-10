@@ -139,15 +139,17 @@ fun GameScreen(
     var speed by remember { mutableIntStateOf(0) }
 
     // Unified Performance & Watchdog Logic
+    val gameplayPerfSample = rememberUpdatedState(isPaused || showMenu || isNavigatingToMapper)
     LaunchedEffect(isGameLoaded) {
         if (isGameLoaded) {
             var lastSamples = mainActivity?.samplesWritten?.get() ?: 0L
             var lastTime = System.nanoTime()
-            var zeroSpeedCount = 0
             var startupChecks = 0
 
             while (true) {
-                withFrameNanos { now ->
+                delay(500)
+                val now = System.nanoTime()
+                run {
                     val elapsed = now - lastTime
                     if (elapsed >= 500_000_000) {
                         fps = mainActivity?.getNativeFps() ?: 0
@@ -166,15 +168,14 @@ fun GameScreen(
                         // Dolphin can spend several seconds booting shaders and the
                         // GameCube IPL before its first retro_run(). Do not pause or
                         // destroy its surface based only on missing early audio/video.
-                        if (speed == 0 && fps == 0 && !isPaused && !showMenu && !isNavigatingToMapper) {
-                            zeroSpeedCount++
+                        if (speed == 0 && fps == 0 && !gameplayPerfSample.value) {
                             startupChecks++
                             if (startupChecks == 6) {
                                 Utils.Logger.w("GameScreen", "WATCHDOG: Engine idle detected. Sending soft nudge...")
                                 mainActivity?.nativeForceNextFrame()
                                 mainActivity?.updateNativeActivity()
                             }
-                        } else { zeroSpeedCount = 0 }
+                        }
                     }
                 }
             }
@@ -278,7 +279,6 @@ fun GameScreen(
         // ONLY reset if we actually have a NEW path.
         // Ignore empty paths during navigation transitions.
         if (gamePath.isNotEmpty() && gamePath != lastLoadedPath) {
-            android.util.Log.e("GameScreen", "gamePath changed: $gamePath")
             isGameLoaded = false
             loadAttempted = false
             loadError = null
@@ -293,14 +293,14 @@ fun GameScreen(
     fun startGameLoading() {
         if (showExperimentalDialog) return
         if (!isGameLoaded && !loadAttempted && gamePath.isNotEmpty()) {
-            android.util.Log.e("GameScreen", "Starting game load for: $gamePath")
+            android.util.Log.d("GameScreen", "Starting game load for $platform")
             loadAttempted = true
             lastLoadedPath = gamePath
             loadingScope.launch(Dispatchers.IO) {
                 val result = GameLoader.loadGame(context, mainActivity, platform, gamePath, corePath, storageDir)
                 withContext(Dispatchers.Main) {
                     if (result.success) {
-                        android.util.Log.e("GameScreen", "Game loaded successfully!")
+                        android.util.Log.i("GameScreen", "Game loaded")
                         isGameLoaded = true
                         // Ensure profile is re-read when returning to game
                         mainActivity?.inputManager?.refreshCurrentProfile()
@@ -473,7 +473,7 @@ fun GameScreen(
             if (loadError != null) {
                 val isBiosError = dsPlaceholders.isNotEmpty() && (loadError?.startsWith("BIOS_INVALID_PLACEHOLDERS") == true || loadError?.contains("Zero-filled DS placeholders", true) == true)
                 if (isBiosError) {
-                    android.util.Log.d("ArcDsError", "DS_ERROR_SHOWN: error=$loadError")
+                    LaunchedEffect(loadError) { android.util.Log.d("ArcDsError", "DS_ERROR_SHOWN") }
                     AlertDialog(
                         onDismissRequest = { /* Modal error dialog */ },
                         confirmButton = {},
@@ -605,7 +605,7 @@ fun GameScreen(
                         }
                     )
                 } else {
-                    android.util.Log.d("ArcGameError", "GAME_STARTUP_ERROR_SHOWN: error=$loadError")
+                    LaunchedEffect(loadError) { android.util.Log.d("ArcGameError", "GAME_STARTUP_ERROR_SHOWN") }
                     AlertDialog(
                         onDismissRequest = { /* Modal */ },
                         confirmButton = {},

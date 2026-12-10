@@ -123,6 +123,7 @@ bool LoadCore(const char *libPath) {
         const char *error = dlerror();
         g_coreLoadError = error ? error : "Unknown dlopen failure";
         LOGE("Failed to load core: %s", g_coreLoadError.c_str());
+        ArcCheckpoint("core_library_load_failed");
         return false;
     }
     g_isDolphinCore.store(std::string(libPath).find("dolphin") != std::string::npos);
@@ -522,6 +523,7 @@ void EmuThreadFunc() {
                 }
             } else {
                 LOGE("CORE: retro_load_game failed");
+                ArcCheckpoint("rom_load_failed");
                 g_isRunning.store(false);
             }
             // DIAG: SwanStation was observed to call retro_input_poll every frame

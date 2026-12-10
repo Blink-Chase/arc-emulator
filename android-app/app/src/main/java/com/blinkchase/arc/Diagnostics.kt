@@ -56,6 +56,14 @@ object Diagnostics {
         }
     }
 
+    @Volatile private var launchToken: String? = null
+
+    internal fun launchLog(tag: String, message: String, failed: Boolean = false) {
+        val token = launchToken ?: return
+        val safe = DiagnosticPolicy.redact(message).replace('\n', ' ').replace('\r', ' ').take(400)
+        if (failed) android.util.Log.w(tag, "launch=$token $safe") else android.util.Log.i(tag, "launch=$token $safe")
+    }
+
     private fun create(console: String, core: String): File {
         val id = UUID.randomUUID().toString()
         val dir = File(root, id).also { it.mkdirs() }
@@ -68,6 +76,7 @@ object Diagnostics {
                 if (Build.VERSION.SDK_INT >= 28) it.longVersionCode else @Suppress("DEPRECATION") it.versionCode.toLong()
             }).put("abi", Build.SUPPORTED_ABIS.joinToString()).put("device", deviceInfo()))
         current = dir
+        launchToken = id.take(8).takeUnless { console == "Application" }
         summary(id, "session_created", true)
         prune()
         return dir
@@ -90,6 +99,13 @@ object Diagnostics {
     @Synchronized fun checkpoint(state: String, detail: String = "") {
         current?.let { dir ->
             val meta = read(dir).put("checkpoint", state).put("updated", System.currentTimeMillis())
+            if (state == "startup_failed") {
+                fun nativeStage(name: String) = runCatching {
+                    File(dir, "native.log.$name").takeIf { it.length() in 1..100 }?.readText()?.trim()
+                }.getOrNull() ?: "none"
+                launchLog("GameScreen", "stage=$state lastSuccess=${meta.optString("kotlinLastSuccess")} " +
+                    "nativeStage=${nativeStage("checkpoint")} nativeLastSuccess=${nativeStage("last-success")}", true)
+            } else launchLog("GameScreen", "stage=$state")
             if (state.endsWith("_ok")) meta.put("kotlinLastSuccess", state)
             write(dir, meta)
             append(dir, "Info", "Startup", "$state $detail", true)
@@ -101,6 +117,7 @@ object Diagnostics {
         current?.let { dir ->
             val meta = read(dir)
             if (meta.optString("status") == "Active" && meta.optString("console") != "Application") {
+                launchLog("GameScreen", "status=$status", failed = status != "Completed" && status != "Cancelled")
                 write(dir, meta.put("status", status).put("end", System.currentTimeMillis()))
                 append(dir, "Info", "Session", status, true)
                 if (!status.startsWith("Unresponsive")) create("Application", "idle")
@@ -280,6 +297,7 @@ object Diagnostics {
     }
 
     fun record(level: String, tag: String, message: String) {
+        if (DiagnosticPolicy.isRoutineFrameworkLog(level, tag, message)) return
         if (tag == "ArcScanner" && (message.startsWith("Found Game:") || message.startsWith("Scanning directory:"))) return
         val target = synchronized(this) { current?.let { it to logGeneration } } ?: return
         val root = if (::app.isInitialized) storageRoot() else null
@@ -461,7 +479,18 @@ object Diagnostics {
         return directories().sortedByDescending { read(it).optLong("start") }
             .joinToString("\n") { dir ->
                 "Session ${dir.name}\n" + listOf("kotlin.jsonl.1", "kotlin.jsonl", "native.log.1", "native.log")
-                    .joinToString("\n") { File(dir, it).takeIf(File::isFile)?.readText().orEmpty() }
+                    .joinToString("\n") { name ->
+                        val file = File(dir, name).takeIf(File::isFile)
+                        if (file == null) "" else if (name.startsWith("kotlin.jsonl")) {
+                            file.useLines { lines -> lines.filterNot { line ->
+                                runCatching {
+                                    val entry = JSONObject(line)
+                                    DiagnosticPolicy.isRoutineFrameworkLog(entry.optString("severity"),
+                                        entry.optString("tag"), entry.optString("message"))
+                                }.getOrDefault(false)
+                            }.joinToString("\n") }
+                        } else file.readText()
+                    }
             }
     }
 

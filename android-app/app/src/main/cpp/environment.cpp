@@ -354,14 +354,12 @@ bool EnvironmentCallback(unsigned cmd, void *data) {
     case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
       if (data && !g_saveDir.empty()) {
         *(const char **)data = g_saveDir.c_str();
-        LOGD("GET_SAVE_DIRECTORY: %s", g_saveDir.c_str());
         return true;
       }
           return false;
     case RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY:
       if (data && !g_systemDir.empty()) {
         *(const char **)data = g_systemDir.c_str();
-        LOGD("GET_CORE_ASSETS_DIRECTORY: %s", g_systemDir.c_str());
         return true;
       }
           return false;

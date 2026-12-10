@@ -33,21 +33,24 @@ object GameLoader {
         if (!mainActivity.nativeSessionStopped() || !mainActivity.audioSessionStopped()) return@withContext LoadResult(false,
             "Previous core or audio worker is unresponsive. Close and reopen Arc before trying again.")
         mainActivity.nativeConfigureDiagnostics(Diagnostics.begin(platform.name, File(preferredCorePath).name, mainActivity.activeGameName))
+        val started = android.os.SystemClock.elapsedRealtime()
+        Diagnostics.launchLog("GameScreen", "requested game=${artworkLogName(mainActivity.activeGameName.orEmpty())} platform=$platform")
         Diagnostics.gameSelected(mainActivity.activeGameName, gamePath)
         Diagnostics.checkpoint("content_access_begin")
         try {
             val result = loadGameInternal(context, mainActivity, platform, gamePath, preferredCorePath, storageDir)
             if (!result.success) {
-                mainActivity.nativeQuitGame()
                 Diagnostics.checkpoint("startup_failed", result.errorMessage.orEmpty())
+                mainActivity.nativeQuitGame()
                 Diagnostics.finish(if (mainActivity.nativeSessionStopped()) "Failed to start" else "Unresponsive (reopen Arc)")
-            }
+            } else Diagnostics.launchLog("GameScreen", "status=ROM_LOADED elapsedMs=${android.os.SystemClock.elapsedRealtime() - started}")
             result
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             mainActivity.nativeQuitGame()
             Diagnostics.finish("Cancelled")
             throw cancelled
         } catch (failure: Exception) {
+            Diagnostics.checkpoint("startup_failed", failure.javaClass.simpleName)
             mainActivity.nativeQuitGame()
             Diagnostics.record("Error", TAG, failure.javaClass.simpleName + ": " + failure.message)
             Diagnostics.finish(if (mainActivity.nativeSessionStopped()) "Failed to start" else "Unresponsive (reopen Arc)")
@@ -70,8 +73,7 @@ object GameLoader {
         
         Log.d(TAG, "=== Starting Game Load ===")
         Log.d(TAG, "Platform: $platform")
-        Log.d(TAG, "Game: $gamePath")
-        Log.d(TAG, "Preferred Core: $preferredCorePath")
+        Log.d(TAG, "Preferred core: ${File(preferredCorePath).name}")
         
         // Step 1: Verify device architecture
         val deviceArch = LibraryDiagnostics.getPrimaryAbi()
@@ -134,7 +136,7 @@ object GameLoader {
             gameFile.absolutePath
         }
         if (contentPath != gameFile.absolutePath) {
-            Log.i(TAG, "Loading $platform multi-disk playlist: $contentPath")
+            Diagnostics.launchLog("GameScreen", "content=multi_disk_playlist platform=$platform")
         }
 
         // Step 3: Clean up previous state
@@ -186,7 +188,7 @@ object GameLoader {
                     "Invalid PS2 BIOS: expected a 4 MiB SCPH-39001 dump at ${ps2Bios.absolutePath}."
                 )
             }
-            Log.d(TAG, "PCSX2 BIOS preflight passed: ${ps2Bios.absolutePath} (${ps2Bios.length()} bytes)")
+            Diagnostics.launchLog("ArcBIOS", "validation=PASSED system=PS2 bytes=${ps2Bios.length()}")
         }
 
         if (platform == Platform.PS1) {
@@ -206,7 +208,7 @@ object GameLoader {
                         "Import scph5501.bin (or scph5500/scph5502) in BIOS Manager first."
                 )
             }
-            Log.d(TAG, "PS1 BIOS preflight passed: ${found.joinToString { it.name }}")
+            Diagnostics.launchLog("ArcBIOS", "validation=PASSED system=PS1 found=${found.size}")
         }
 
 
@@ -267,7 +269,7 @@ object GameLoader {
         
         Log.d(TAG, "Cores to try: ${coresToTry.size}")
         coresToTry.forEachIndexed { index, core ->
-            Log.d(TAG, "  $index: ${core.name} (${core.path})")
+            Log.d(TAG, "  $index: ${core.name}")
         }
         
         // Step 8: Try loading cores
@@ -275,7 +277,7 @@ object GameLoader {
         var lastError: String? = null
         var successfulCore: String? = null
         
-        for (coreInfo in coresToTry) {
+        for ((index, coreInfo) in coresToTry.withIndex()) {
             // Skip if this core crashed previously
             if (coreInfo.path == lastCrashedCore) {
                 Log.w(TAG, "Skipping ${coreInfo.name} (previously crashed)")
@@ -310,6 +312,8 @@ object GameLoader {
             // Try loading the core
             try {
                 Diagnostics.coreSelected(File(coreInfo.path))
+                val reason = if (coreInfo.path == preferredCorePath) "requested" else "compatible_fallback"
+                Diagnostics.launchLog("ArcCore", "selected=${coreInfo.name} reason=$reason attempt=${index + 1}/${coresToTry.size}")
                 if (platform == Platform.DS) {
                     val dsSystem = File(storageDir, "system")
                     val dsStatusJson = JSONObject()
@@ -334,11 +338,12 @@ object GameLoader {
                     val invalid = DsFirmwareValidation.inspect(dsSystem)
                     if (invalid != null) Diagnostics.record("Warning", TAG, invalid)
                 }
-                Diagnostics.checkpoint("system_directory_ready_ok", "GET_SYSTEM_DIRECTORY=${File(storageDir, "system").absolutePath}")
+                Diagnostics.checkpoint("system_directory_ready_ok")
                 Diagnostics.checkpoint("core_file_found_ok", coreInfo.name)
                 val saveDirectory = DsCoreStorage.gameSaveDirectory(File(storageDir, "saves"), coreInfo.path, gamePath).also { it.mkdirs() }
                 mainActivity.setSystemDirectories(File(storageDir, "system").absolutePath, saveDirectory.absolutePath)
                 val errorMsg = mainActivity.loadCore(coreInfo.path)
+                Diagnostics.launchLog("ArcCore", "libraryLoaded=${errorMsg == null} core=${coreInfo.name}", failed = errorMsg != null)
                 if (errorMsg == null) CoreManager.recordRuntimeIdentity(context, File(coreInfo.path))
                 
                 if (errorMsg == null) {

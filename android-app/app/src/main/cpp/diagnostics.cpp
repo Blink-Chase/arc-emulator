@@ -16,6 +16,8 @@ namespace {
 std::mutex mutex;
 int fd = -1;
 std::string path;
+std::string launch;
+std::string lastCheckpoint;
 size_t bytes = 0;
 long rateSecond = 0;
 unsigned rateCount = 0;
@@ -57,6 +59,12 @@ void ArcDiagnosticOpen(const char *file) {
     std::lock_guard<std::mutex> lock(mutex);
     if (fd >= 0) close(fd);
     path = file;
+    const auto slash = path.rfind('/');
+    const auto parent = slash == std::string::npos || slash == 0 ? std::string::npos : path.rfind('/', slash - 1);
+    const auto directory = slash == std::string::npos ? std::string() : path.substr(parent == std::string::npos ? 0 : parent + 1,
+        slash - (parent == std::string::npos ? 0 : parent + 1));
+    launch = directory.size() == 36 ? directory.substr(0, 8) : "unknown";
+    lastCheckpoint.clear();
     fd = open(file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     struct stat info{};
     bytes = fd >= 0 && fstat(fd, &info) == 0 ? info.st_size : 0;
@@ -92,6 +100,11 @@ void ArcLog(int priority, const char *format, ...) {
 }
 void ArcCheckpoint(const char *state) {
     std::lock_guard<std::mutex> lock(mutex);
+    if (lastCheckpoint != state) {
+        __android_log_print(strstr(state, "failed") ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
+            "ArcNative", "launch=%s stage=%s", launch.c_str(), state);
+        lastCheckpoint = state;
+    }
     const std::string line = std::string("CHECKPOINT ") + state;
     Write(line.c_str(), ANDROID_LOG_INFO, true);
     // Independent atomic checkpoint survives journal rotation, no signal handler involved.

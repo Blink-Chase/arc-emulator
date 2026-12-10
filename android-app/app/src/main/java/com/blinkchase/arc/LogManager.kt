@@ -77,31 +77,13 @@ object LogManager {
                     
                     val entry = parseLogLine(line) ?: continue
                     
-                    // --- NUCLEAR SYSTEM FILTERING ---
-                    if (_isNuclearModeEnabled.value) {
-                        val ignoredTags = listOf(
-                            "View", "VRI", "HWUI", "ImeFocusController", 
-                            "InputMethodManager", "InputMethodManagerUtils", 
-                            "InsetsController", "ImeTracker", "InputTransport", 
-                            "Kumiho-Kumiho", "ProfileInstaller", "WindowManager", 
-                            "SurfaceFlinger", "WindowOrga", "BLASTBufferQueue"
-                        )
-                        if (ignoredTags.any { entry.tag.contains(it, ignoreCase = true) } ||
-                            entry.message.contains("!!! REPEAT", true) ||
-                            entry.message.contains("frameRate", true) ||
-                            entry.message.contains("getPackageName") ||
-                            entry.message.contains("mWNT", true)) {
-                            continue // Drop these immediately
-                        }
-                    }
+                    if (_isNuclearModeEnabled.value &&
+                        DiagnosticPolicy.isRoutineFrameworkLog(entry.level, entry.tag, entry.message)) continue
 
-                    if (lastEntry != null && 
-                        lastEntry!!.tag == entry.tag && 
-                        lastEntry!!.level == entry.level && 
-                        lastEntry!!.message == entry.message) {
-                        
-                        lastEntry!!.count++
-                        lastEntry!!.endTime = System.currentTimeMillis()
+                    if (lastEntry != null && lastEntry.tag == entry.tag &&
+                        lastEntry.level == entry.level && lastEntry.message == entry.message) {
+                        lastEntry.count++
+                        lastEntry.endTime = System.currentTimeMillis()
                     } else {
                         addEntryToBuffer(entry)
                         lastEntry = entry
