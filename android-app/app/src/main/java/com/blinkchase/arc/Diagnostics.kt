@@ -71,10 +71,8 @@ object Diagnostics {
             .put("pid", Process.myPid()).put("process", app.packageName).put("processToken", processToken)
             .put("start", System.currentTimeMillis()).put("console", console).put("core", core)
             .put("status", "Active").put("checkpoint", "session_created").put("kotlinLastSuccess", "session_created")
-            .put("appVersion", app.packageManager.getPackageInfo(app.packageName, 0).versionName)
-            .put("build", app.packageManager.getPackageInfo(app.packageName, 0).let {
-                if (Build.VERSION.SDK_INT >= 28) it.longVersionCode else @Suppress("DEPRECATION") it.versionCode.toLong()
-            }).put("abi", Build.SUPPORTED_ABIS.joinToString()).put("device", deviceInfo()))
+            .put("appVersion", BuildConfig.VERSION_NAME).put("build", BuildConfig.VERSION_CODE)
+            .put("abi", Build.SUPPORTED_ABIS.joinToString()).put("device", deviceInfo()))
         current = dir
         launchToken = id.take(8).takeUnless { console == "Application" }
         summary(id, "session_created", true)
@@ -553,7 +551,8 @@ object Diagnostics {
             fun entry(name: String, data: ByteArray) {
                 zip.putNextEntry(java.util.zip.ZipEntry(name)); zip.write(data); zip.closeEntry()
             }
-            entry("report.txt", readable("Arc diagnostics — no cause inferred from checkpoints alone\n${deviceInfo()}\n" +
+            entry("report.txt", readable("Arc diagnostics — no cause inferred from checkpoints alone\n" +
+                "Exported by Arc ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})\n${deviceInfo()}\n" +
                 "Native traces are unsymbolicated unless matching symbols are supplied.\n\n" +
                 storageSummary + "\n\n" +
                 reports.joinToString("\n\n") { it.toString(2) } + "\n\nInstalled native files:\n" + coreInventory()))

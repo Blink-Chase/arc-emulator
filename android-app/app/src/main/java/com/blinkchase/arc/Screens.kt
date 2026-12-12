@@ -1043,15 +1043,14 @@ fun AboutScreen(storageDir: File, gameDao: GameDao, prefs: SharedPreferences, on
             }
             Spacer(modifier = Modifier.height(24.dp))
             Text(text = "Arc Emulator", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-            Text(text = "Version 1.6.0", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+            Text(text = "Version ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
             Spacer(modifier = Modifier.height(32.dp))
             Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))) {
                 Column(modifier = Modifier.padding(16.dp)) { Text(text = "A high-performance multi-platform emulator frontend built with Jetpack Compose and Libretro cores.", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()) }
             }
             Spacer(modifier = Modifier.height(24.dp))
             Text(text = "COMMUNITY & SOURCE", style = MaterialTheme.typography.labelSmall, color = Color.Gray, modifier = Modifier.align(Alignment.Start).padding(start = 8.dp, bottom = 8.dp) )
-            AboutLinkItem(title = "GitHub Repository", subtitle = "View source code & report issues", icon = Icons.Default.Code, onClick = { uriHandler.openUri("https://github.com/blinkchase/arc-emulator") })
-            AboutLinkItem(title = "Official Website", subtitle = "Learn more about the project", icon = Icons.Default.Public, onClick = { uriHandler.openUri("https://blinkchase.com/arc") })
+            AboutLinkItem(title = "GitHub Repository", subtitle = "View source code & report issues", icon = Icons.Default.Code, onClick = { uriHandler.openUri("https://github.com/Blink-Chase/arc-emulator") })
             
             Spacer(modifier = Modifier.height(24.dp))
             
@@ -1075,9 +1074,9 @@ fun AboutScreen(storageDir: File, gameDao: GameDao, prefs: SharedPreferences, on
             Text(text = "CREDITS", style = MaterialTheme.typography.labelSmall, color = Color.Gray, modifier = Modifier.align(Alignment.Start).padding(start = 8.dp, bottom = 8.dp))
             Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("• Powered by Libretro API", style = MaterialTheme.typography.bodySmall)
+                    Text("• Powered by Libretro", style = MaterialTheme.typography.bodySmall)
                     Text("• Icons by Material Design", style = MaterialTheme.typography.bodySmall)
-                    Text("• Artwork by ScreenScraper", style = MaterialTheme.typography.bodySmall)
+                    Text("• Artwork provided by Libretro Thumbnails and ScreenScraper", style = MaterialTheme.typography.bodySmall)
                 }
             }
             Spacer(modifier = Modifier.height(48.dp))
