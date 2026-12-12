@@ -3,7 +3,7 @@ package com.blinkchase.arc
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 internal const val obsoleteArtworkProvider = "OBSOLETE"
-internal const val artworkMatchPolicy = 6
+internal const val artworkMatchPolicy = 7
 internal const val primaryLibretroArtwork = "Named_Boxarts"
 
 internal fun GameFile.hasAutomaticArtwork(): Boolean =

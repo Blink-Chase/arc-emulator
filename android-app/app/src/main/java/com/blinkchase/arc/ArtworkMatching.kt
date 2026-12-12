@@ -8,7 +8,7 @@ internal val artworkTypes = listOf("Named_Boxarts", "Named_Snaps", "Named_Titles
 internal val ahoyNinjaArtworkNames = listOf("Last Ninja, The (1986)(Ahoy!-Ion International)",
     "Last Ninja, The (1986)(Ahoy! - Ion International)", "The Last Ninja (1986) (Ahoy!)")
 internal fun GameFile.hasAmbiguousAhoyNinjaLabel() = platform == Platform.C64 &&
-    artworkStem(name).lowercase(Locale.ROOT) in setOf("lastninja", "lastninj", "lastninj_09747_01")
+    artworkStem(name).lowercase(Locale.ROOT) in setOf("lastninja", "lastninj", "lastninj_09747_01", "the last ninja")
 internal const val thumbnailHost = "thumbnails.libretro.com"
 internal const val githubRawHost = "raw.githubusercontent.com"
 internal const val githubApiHost = "api.github.com"
@@ -193,7 +193,17 @@ internal fun artworkNames(game: GameFile): List<String> {
         artworkSerial(game.name) ?: artworkSerial(game.path.substringAfterLast('/'))
     } else null
     val title = artworkTitle(name)
+    // WHDLoad install versions are not sequel numbers. Prefer verified spelling
+    // before bounded direct requests, whose GitHub paths are case-sensitive.
+    val whdBox = if (game.platform == Platform.AMIGA) {
+        when (name.replace(Regex("""(?i)_v\d+(?:\.\d+)*$"""), "").lowercase(Locale.ROOT)) {
+            "mortalkombat" -> "Mortal Kombat"
+            "princeofpersia" -> "Prince of Persia"
+            else -> null
+        }
+    } else null
     val canonical = when {
+        whdBox != null -> whdBox
         game.platform == Platform.WONDERSWAN && name.equals(beatmaniaSource, true) -> beatmaniaCover
         game.platform == Platform.AMIGA && artworkTitle(amigaBases(name).firstOrNull() ?: name).key in wormsAliases ->
             "$wormsTitle (Europe) (AGA)"

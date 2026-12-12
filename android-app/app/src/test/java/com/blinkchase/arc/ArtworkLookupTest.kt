@@ -87,6 +87,34 @@ class ArtworkLookupTest {
     @Test fun original404FallsBackToGithub() = runBlocking { assertGithubFallback(404) }
     @Test fun originalTimeoutFallsBackToGithub() = runBlocking { assertGithubFallback(null) }
 
+    @Test fun amigaPackagesFindOfficialBoxArtEvenWithoutACatalogue() = runBlocking {
+        for ((folder, title) in listOf("MortalKombat_V0" to "Mortal Kombat", "PrinceOfPersia_v4" to "Prince of Persia")) {
+            val fixture = GameFile(name = folder, platform = Platform.AMIGA, path = tmp.newFolder(folder).path)
+            assertEquals(title, directArtworkNames(artworkNames(fixture)).first())
+            for (indexed in listOf(false, true)) {
+                val http = FakeHttp { call, file -> when (call.host) {
+                    thumbnailHost -> ArtworkHttpResponse(404)
+                    githubApiHost -> if (indexed) json(file, tree("Named_Boxarts/$title.png")) else throw SocketTimeoutException()
+                    githubRawHost -> if (call.url.toHttpUrl().pathSegments.last() == "$title.png") png(file)
+                        else ArtworkHttpResponse(404)
+                    else -> error("Unexpected fallback")
+                } }
+                val result = lookup(http).find(fixture, null)
+                assertEquals("$folder indexed=$indexed", ArtworkProvider.GITHUB, result.artwork?.provider)
+                assertEquals("Named_Boxarts", result.artwork?.type)
+                assertTrue(File(result.artwork!!.reference).isFile)
+                assertFalse(http.calls.any { "Kombat%20II" in it.path || "Persia%202" in it.path })
+            }
+        }
+    }
+
+    @Test fun unverifiedDisplayNameCannotSelectSystemThreeForAhoy() = runBlocking {
+        val http = FakeHttp { _, _ -> error("Unverified release") }
+        val result = lookup(http).find(game.copy(platform = Platform.C64, name = "The Last Ninja"), null)
+        assertNull(result.artwork)
+        assertTrue(result.events.any { it.outcome == ArtworkOutcome.AMBIGUOUS })
+    }
+
     private fun ahoyFixture(): GameFile {
         val archive = tmp.newFile("LASTNINJ_09747_01.zip")
         java.util.zip.ZipOutputStream(archive.outputStream()).use { zip ->
