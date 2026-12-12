@@ -15,6 +15,7 @@ class DiagnosticStorageTest {
         try {
             repeat(15) {
                 Diagnostics.begin("TEST", "fixture.so", "Go")
+                Diagnostics.gameSelected("PrivateTitle", "/storage/private/PrivateTitle.nds")
                 Diagnostics.checkpoint("fixture_checkpoint_ok", "token=sensitive-fixture-token\nGo")
                 Diagnostics.checkpoint("startup_failed", "fixture error")
                 Diagnostics.finish()
@@ -40,10 +41,16 @@ class DiagnosticStorageTest {
             assertNotEquals(archive.name, secondArchive.name)
             assertTrue(archive.exists())
             ZipFile(secondArchive).use { zip ->
-                val raw = zip.getEntry("raw/${latest.getString("id")}/tombstone.pb")
-                assertNotNull(raw)
-                assertArrayEquals(rawTrace.readBytes(), zip.getInputStream(raw).readBytes())
+                assertNotNull(zip.getEntry("frames.txt"))
+                zip.entries().asSequence().forEach { entry ->
+                    assertFalse(entry.name.startsWith("raw/"))
+                    val text = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                    assertFalse(text.contains("raw-sensitive-fixture"))
+                    assertFalse(text.contains("PrivateTitle"))
+                }
             }
+            assertEquals("raw-sensitive-fixture", rawTrace.readText())
+            assertFalse(Diagnostics.copyableReport().contains("PrivateTitle"))
             Diagnostics.clear()
             assertEquals("preserve me", unrelated.readText())
         } finally { unrelated.delete() }

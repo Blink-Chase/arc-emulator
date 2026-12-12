@@ -160,6 +160,7 @@ fun ArcHomeScreen(
     
     // Smart Crash Recovery Logic
     val hasPendingCrash = remember { prefs.getBoolean(MainActivity.KEY_CRASH_PENDING, false) }
+    val reportScope = rememberCoroutineScope()
     var showSmartCrashDialog by remember { mutableStateOf(hasPendingCrash) }
     val crashSnippet = remember { prefs.getString(MainActivity.KEY_LAST_CRASH_SNIPPET, "") ?: "" }
 
@@ -192,17 +193,17 @@ fun ArcHomeScreen(
                         )
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text("The full logs have been saved. Would you like to export them to report this issue?", style = MaterialTheme.typography.bodySmall)
+                    Text("Share a filtered diagnostic ZIP? Review it before attaching it to a GitHub issue.", style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    val path = LogManager.exportLogs(context)
-                    if (path != null) {
-                        Toast.makeText(context, "Diagnostic report ready to share", Toast.LENGTH_LONG).show()
+                    reportScope.launch {
+                        if (LogManager.exportLogs(context) != null) {
+                            showSmartCrashDialog = false
+                            prefs.edit { remove(MainActivity.KEY_CRASH_PENDING) }
+                        } else Toast.makeText(context, "Could not share diagnostic report", Toast.LENGTH_LONG).show()
                     }
-                    showSmartCrashDialog = false
-                    prefs.edit { remove(MainActivity.KEY_CRASH_PENDING) }
                 }) {
                     Text("Export & Close")
                 }
@@ -259,7 +260,7 @@ fun ArcHomeScreen(
                         prefs.edit { remove(MainActivity.KEY_LAST_CRASHED_CORE) }
                     },
                     onViewWiki = {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/blinkchase/arc-emulator/wiki"))
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Blink-Chase/arc-emulator#%EF%B8%8F-troubleshooting--tips"))
                         context.startActivity(intent)
                     }
                 )

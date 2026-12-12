@@ -136,8 +136,8 @@ object LogManager {
 
     fun getBufferedLogs(): List<LogEntry> = logBuffer.toList()
 
-    fun exportLogs(context: Context): String? = runCatching {
-        Diagnostics.export(false).also { Diagnostics.share(context, it) }.absolutePath
+    suspend fun exportLogs(context: Context): String? = runCatching {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Diagnostics.export(false) }.also { Diagnostics.share(context, it) }.absolutePath
     }.getOrNull()
 
     fun saveCrashLog(context: Context, throwable: Throwable): String? {

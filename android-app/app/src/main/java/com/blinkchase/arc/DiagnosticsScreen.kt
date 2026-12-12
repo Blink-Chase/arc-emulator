@@ -33,7 +33,7 @@ fun DiagnosticsScreen(onBack: () -> Unit, onLibraryChecks: () -> Unit) {
     var logs by remember { mutableStateOf<String?>(null) }
     var clear by remember { mutableStateOf(false) }
     var export by remember { mutableStateOf(false) }
-    var raw by remember { mutableStateOf(false) }
+    var frames by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var advanced by remember { mutableStateOf(false) }
     var advancedRecovery by remember { mutableStateOf(context.getSharedPreferences(MainActivity.PREFS_NAME, android.content.Context.MODE_PRIVATE).getBoolean(RECOVERY_ADVANCED, false)) }
@@ -44,24 +44,37 @@ fun DiagnosticsScreen(onBack: () -> Unit, onLibraryChecks: () -> Unit) {
             inventory = Diagnostics.coreInventory()
         }
     }
+    fun copyReport() {
+        busy = true
+        scope.launch {
+            try {
+                val report = withContext(Dispatchers.IO) { Diagnostics.copyableReport() }
+                context.getSystemService(android.content.ClipboardManager::class.java)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("Arc diagnostic report", report))
+                Toast.makeText(context, "Report copied. Review before sharing.", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                Toast.makeText(context, "Could not copy diagnostic report", Toast.LENGTH_LONG).show()
+            } finally { busy = false }
+        }
+    }
     fun exportReport() {
         export = false
         busy = true
         scope.launch {
             try {
-                val file = withContext(Dispatchers.IO) { Diagnostics.export(raw) }
+                val file = withContext(Dispatchers.IO) { Diagnostics.export(frames) }
                 Diagnostics.share(context, file)
             } catch (_: Exception) {
                 Toast.makeText(context, "Could not export diagnostic report", Toast.LENGTH_LONG).show()
             } finally { busy = false }
         }
     }
+    val recent = sessions.firstOrNull { it.optString("console") != "Application" } ?: sessions.firstOrNull()
     Column(Modifier.fillMaxSize()) {
         ScreenHeader("Diagnostics", Icons.AutoMirrored.Filled.ArrowBack, onBack)
         LazyColumn(Modifier.weight(1f).padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 DiagnosticCard("Recent Session") {
-                    val recent = sessions.firstOrNull { it.optString("console") != "Application" } ?: sessions.firstOrNull()
                     if (recent == null) Text("No diagnostic sessions yet.") else {
                         if (recent.optString("game").isNotBlank()) Text(recent.optString("game"))
                         Text("${recent.optString("console")} • ${recent.optString("core")}")
@@ -70,7 +83,7 @@ fun DiagnosticsScreen(onBack: () -> Unit, onLibraryChecks: () -> Unit) {
                         Text("Last successful checkpoint: ${recent.optString("lastSuccessfulCheckpoint", "session_created")}")
                         Text("Last operation: ${recent.optString("nativeCheckpoint", recent.optString("checkpoint"))}")
                         Text("Game titles stay local and are omitted from exports. Checkpoints locate an operation; they do not prove a crash cause.", style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = { detail = recent.toString(2) }) { Text("Inspect details") }
+                        TextButton(onClick = { detail = Diagnostics.safeDetails(recent) }) { Text("Inspect details") }
                     }
                 }
             }
@@ -86,18 +99,28 @@ fun DiagnosticsScreen(onBack: () -> Unit, onLibraryChecks: () -> Unit) {
                     Text(audioSummary, style = MaterialTheme.typography.bodySmall)
                 }
             }
+            val history = sessions.filter { it !== recent && it.optString("console") != "Application" && it.optString("status") in
+                setOf("Completed", "Cancelled", "Failed to start") }
+            if (history.isNotEmpty()) item { Text("Previous Game Sessions", style = MaterialTheme.typography.titleLarge) }
+            items(history) { event ->
+                DiagnosticCard(event.optString("game").ifBlank { event.optString("console") }) {
+                    Text("${event.optString("status")} • ${event.optString("core")}")
+                    Text(DateFormat.getDateTimeInstance().format(Date(event.optLong("start"))))
+                    TextButton(onClick = { detail = Diagnostics.safeDetails(event) }) { Text("Inspect details") }
+                }
+            }
             item { Text("Crash History", style = MaterialTheme.typography.titleLarge) }
             val events = sessions.filter {
                 val state = it.optString("status")
-                state != "Active" && state != "Completed" && state != "Cancelled" && state != "Failed to start"
+                state.isNotBlank() && state != "Active" && state != "Completed" && state != "Cancelled" && state != "Failed to start"
             }
             if (events.isEmpty()) item { Text("No recorded crashes or unexpected exits.") }
-            items(events, key = { it.optString("id") }) { event ->
+            items(events) { event ->
                 DiagnosticCard(event.optString("status")) {
                     Text("${event.optString("console")} • ${event.optString("core")}")
                     Text(DateFormat.getDateTimeInstance().format(Date(event.optLong("start"))))
                     Text("Exit reason: ${event.optString("exitReason", "unavailable")} • status/signal: ${event.optString("exitStatus", "unknown")}")
-                    TextButton(onClick = { detail = event.toString(2) }) { Text("Inspect details") }
+                    TextButton(onClick = { detail = Diagnostics.safeDetails(event) }) { Text("Inspect details") }
                 }
             }
             item { DiagnosticCard("Device Information") { Text(Diagnostics.deviceInfo()) } }
@@ -110,8 +133,15 @@ fun DiagnosticsScreen(onBack: () -> Unit, onLibraryChecks: () -> Unit) {
             }
             item {
                 DiagnosticCard("Diagnostic Actions") {
-                    Text("Reports stay on this device until you share them. Up to 12 sessions are retained. Raw Android traces can contain sensitive data.")
-                    Button(enabled = !busy, onClick = { raw = false; export = true }) { Text("Export Diagnostic Report") }
+                    Text("Arc keeps up to 12 sessions locally. Copy a report or save the ZIP through the share sheet. Review it, then paste the text or attach the ZIP to a GitHub issue with steps to reproduce. Nothing is uploaded automatically.")
+                    OutlinedButton(enabled = !busy, onClick = ::copyReport) { Text("Copy Diagnostic Report") }
+                    TextButton(onClick = {
+                        runCatching {
+                            context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse("https://github.com/Blink-Chase/arc-emulator/issues")))
+                        }.onFailure { Toast.makeText(context, "Could not open GitHub", Toast.LENGTH_SHORT).show() }
+                    }) { Text("Open GitHub Issues") }
+                    Button(enabled = !busy, onClick = { frames = false; export = true }) { Text("Export Diagnostic Report") }
                     OutlinedButton(onClick = {
                         scope.launch { logs = withContext(Dispatchers.IO) { Diagnostics.detailedLogs() } }
                     }) { Text("View Detailed Logs") }
@@ -139,8 +169,8 @@ fun DiagnosticsScreen(onBack: () -> Unit, onLibraryChecks: () -> Unit) {
     }
     if (export) AlertDialog(onDismissRequest = { export = false }, title = { Text("Export diagnostic report") },
         text = { Column {
-            Text("The readable report redacts private paths. Raw tombstones/ANR traces may contain ROM names, paths or memory contents. Only include them if you agree to share that data.")
-            Row { Checkbox(checked = raw, onCheckedChange = { raw = it }); Text("Include raw Android traces (optional)", Modifier.padding(top = 12.dp)) }
+            Text("Reports include device model, session times, core information and checkpoints. Review before sharing. Advanced frames add native library names and code offsets where available. Raw traces and memory stay local.")
+            Row { Checkbox(checked = frames, onCheckedChange = { frames = it }); Text("Include advanced native frames", Modifier.padding(top = 12.dp)) }
         } }, confirmButton = { TextButton(onClick = ::exportReport) { Text("Open share sheet") } },
         dismissButton = { TextButton(onClick = { export = false }) { Text("Cancel") } })
     if (clear) AlertDialog(onDismissRequest = { clear = false }, title = { Text("Clear diagnostic history?") },
@@ -149,7 +179,7 @@ fun DiagnosticsScreen(onBack: () -> Unit, onLibraryChecks: () -> Unit) {
             scope.launch { withContext(Dispatchers.IO) { Diagnostics.clear() }; refresh++; clear = false }
         }) { Text("Clear history") } }, dismissButton = { TextButton(onClick = { clear = false }) { Text("Cancel") } })
     val text = detail ?: logs
-    if (text != null) AlertDialog(onDismissRequest = { detail = null; logs = null }, title = { Text(if (detail != null) "Session details" else "Detailed logs") },
+    if (text != null) AlertDialog(onDismissRequest = { detail = null; logs = null }, title = { Text(if (detail != null) "Session details" else "Local logs (may contain private paths)") },
         text = { SelectionContainer { LazyColumn(Modifier.heightIn(max = 500.dp)) {
             items(text.lineSequence().toList()) { Text(it, style = MaterialTheme.typography.bodySmall) }
         } } }, confirmButton = { TextButton(onClick = { detail = null; logs = null }) { Text("Close") } })

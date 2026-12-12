@@ -183,7 +183,7 @@ fun CrashRecoveryDialog(event: JSONObject, preview: Boolean = false, onDismiss: 
                 }
 
                 Text(
-                    text = "Reports omit local game labels and redact private paths. Raw traces require separate consent in Diagnostics.",
+                    text = "Review the report before posting to GitHub. It includes device and core details. Game labels, private paths and raw traces stay local.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

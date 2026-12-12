@@ -46,8 +46,7 @@ object DiagnosticPolicy {
         pid == exitPid && exitTime >= start && (end == null || exitTime <= end)
 
     fun redact(text: String, storageRoot: File? = null, filesDir: File? = null): String {
-        // Detailed developer diagnostic reports preserve full paths, game names, and stack traces.
-        // Only security-sensitive credentials, API keys, and tokens are filtered.
+        // Local developer logs can retain paths. Shared reports use DiagnosticReport instead.
         return text
             .replace(Regex("content://[^\\r\\n\"']+"), "<content-uri>")
             .replace(screenCredentials, "$1<redacted>")

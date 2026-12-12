@@ -179,118 +179,16 @@ object Diagnostics {
     }
 
     @Synchronized fun storageLocationsSummary(): String {
-        if (!::app.isInitialized) return "Storage Locations: unavailable (uninitialized)"
         val root = storageRoot()
-        val systemDir = File(root, "system")
-        val savesDir = File(root, "saves")
-        val permanentBackupsDir = File(root, "backups/bios")
-        val legacyBackupsDir = File(root, "bios-backups")
-        val coresDir = File(app.filesDir, "cores")
-        val nativeLibDir = File(app.applicationInfo.nativeLibraryDir)
-
-        val latestSession = sessions().firstOrNull { it.optString("console") != "Application" } ?: sessions().firstOrNull()
-        val activeCore = latestSession?.optString("core").takeIf { !it.isNullOrBlank() && it != "startup" && it != "idle" } ?: "No active core"
-        val recordedCoreFullPath = latestSession?.optString("coreFullPath").takeIf { !it.isNullOrBlank() }
-        val activeGame = latestSession?.optString("gameName", latestSession.optString("game")).takeIf { !it.isNullOrBlank() } ?: "None"
-        val romLocation = latestSession?.optString("romLocation").takeIf { !it.isNullOrBlank() } ?: "None"
-        val romFullPath = latestSession?.optString("romFullPath").takeIf { !it.isNullOrBlank() } ?: "None"
-        val romFileName = latestSession?.optString("romFileName").takeIf { !it.isNullOrBlank() } ?: "None"
-        val consolePlatform = latestSession?.optString("console").takeIf { !it.isNullOrBlank() } ?: "Unknown"
-        val dsBiosStatus = latestSession?.optJSONObject("dsBiosStatus")?.toString(2)
-
-        val resolvedCoreFile = when {
-            recordedCoreFullPath != null && File(recordedCoreFullPath).exists() -> File(recordedCoreFullPath)
-            activeCore != "No active core" -> sequenceOf(
-                File(app.filesDir, "cores/$activeCore"),
-                File(app.applicationInfo.nativeLibraryDir, "$activeCore"),
-                File(root, "cores/$activeCore")
-            ).firstOrNull { it.exists() }
-            else -> null
-        }
-
-        val coreStatus = when {
-            resolvedCoreFile != null && resolvedCoreFile.canRead() -> "Available (${resolvedCoreFile.absolutePath})"
-            recordedCoreFullPath != null -> "Unavailable (path missing on disk)"
-            activeCore != "No active core" -> "Unknown (historical session metadata missing path)"
-            else -> "Not loaded"
-        }
-
-        val observedSystemDir = latestSession?.optString("observedSystemDirectory").takeIf { !it.isNullOrBlank() }
-        val systemDirMatch = when {
-            observedSystemDir == null -> "Unknown"
-            runCatching { File(observedSystemDir).canonicalPath }.getOrDefault(observedSystemDir) ==
-                runCatching { systemDir.canonicalPath }.getOrDefault(systemDir.absolutePath) -> "Match"
-            else -> "Mismatch (observed='$observedSystemDir', configured='${systemDir.absolutePath}')"
-        }
-
-        val romPaths = runCatching {
-            val prefs = app.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-            RomDirectories.configured(prefs)
-        }.getOrDefault(emptyList())
-
-        val romSummaryLines = if (romPaths.isEmpty()) {
-            "  Configured ROM library roots: none configured"
-        } else {
-            buildString {
-                appendLine("  Configured ROM Library Roots (${romPaths.size}):")
-                for (path in romPaths) {
-                    val file = File(path)
-                    val accessStatus = if (path.startsWith("content://")) "Ready (SAF)" else if (!file.exists()) "Missing" else if (!file.canRead()) "Inaccessible" else "Ready"
-                    appendLine("    - $path [Friendly: ${formatRomLocationStatic(path)}] [Status: $accessStatus]")
-                }
-            }.trimEnd()
-        }
-
-        val romFileObj = if (romFullPath != "None") File(romFullPath) else null
-        val romSizeStr = if (romFileObj != null && romFileObj.exists()) "${romFileObj.length()} bytes" else "Unavailable"
-        val romAccessStr = if (romFileObj != null && romFileObj.exists() && romFileObj.canRead()) "Accessible" else "Unavailable/Missing"
-
-        val biosBackupPath = when {
-            permanentBackupsDir.exists() -> permanentBackupsDir.absolutePath
-            else -> "Arc/backups/bios (not yet created)"
-        }
-
-        return buildString {
-            appendLine("=== Device and Android Environment ===")
-            appendLine("  Device Info: ${deviceInfo()}")
-            appendLine("  Arc storage root (Actual): ${root.absolutePath}")
-            appendLine()
-            appendLine("=== Selected Game and ROM Information ===")
-            appendLine("  Game title: $activeGame")
-            appendLine("  ROM filename: $romFileName")
-            appendLine("  Exact ROM full path: $romFullPath")
-            appendLine("  Friendly storage location: $romLocation")
-            appendLine("  ROM file size: $romSizeStr")
-            appendLine("  ROM accessibility status: $romAccessStr")
-            appendLine("  Console / platform: $consolePlatform")
-            appendLine()
-            appendLine("=== Storage and Directory Verification ===")
-            appendLine("  Configured system directory: ${systemDir.absolutePath}")
-            appendLine("  Actual core-returned system directory: ${observedSystemDir ?: "Unobserved"}")
-            appendLine("  System directory verification: $systemDirMatch")
-            appendLine("  Saves directory: ${savesDir.absolutePath}")
-            appendLine("  Permanent BIOS backup directory: $biosBackupPath")
-            if (legacyBackupsDir.exists()) {
-                appendLine("  Legacy BIOS backup directory: ${legacyBackupsDir.absolutePath} (present)")
+        return listOf("system", "saves", "backups/bios").joinToString("\n") { category ->
+            val dir = File(root, category)
+            val status = when {
+                !dir.isDirectory -> "not found"
+                !dir.canRead() -> "not readable"
+                !dir.canWrite() -> "read only"
+                else -> "available"
             }
-            appendLine("  Installed-core directory: ${coresDir.absolutePath}")
-            appendLine("  Selected core Libretro file: $activeCore [$coreStatus]")
-            appendLine("  Native library directory: ${nativeLibDir.absolutePath}")
-            appendLine()
-            appendLine("=== BIOS and Firmware Status ===")
-            if (dsBiosStatus != null) {
-                appendLine("  DS BIOS Status:\n$dsBiosStatus")
-            } else {
-                appendLine("  DS BIOS Status: No DS session recorded yet")
-            }
-            appendLine()
-            appendLine(romSummaryLines)
-            appendLine()
-            appendLine("=== Native Crash Details & Checkpoints ===")
-            appendLine("  Latest status: ${latestSession?.optString("status", "Unknown")}")
-            appendLine("  Last successful checkpoint: ${latestSession?.optString("lastSuccessfulCheckpoint", "none")}")
-            appendLine("  Native checkpoint: ${latestSession?.optString("nativeCheckpoint", "none")}")
-            appendLine("  Trace summary / Tombstone:\n${latestSession?.optString("traceSummary", "None")}")
+            "$category: $status"
         }
     }
 
@@ -389,7 +287,7 @@ object Diagnostics {
                             val name = if (exit.reason == 5) "tombstone.pb" else "trace.txt"
                             File(dir, name).writeBytes(bytes)
                             meta.put("rawTrace", name).put("traceSummary", if (exit.reason == 5)
-                                TombstoneSummary.describe(bytes) else "Android trace available (raw attachment requires consent)")
+                                TombstoneSummary.describe(bytes) else "Android trace retained locally")
                         } else meta.put("traceSummary", "Trace exceeded 2 MiB retention limit; not retained")
                     }
                 }.onFailure { meta.put("traceSummary", "Android trace unavailable") }
@@ -437,16 +335,7 @@ object Diagnostics {
         zip.getInputStream(zip.getEntry("report.txt")).bufferedReader().use { it.readText() }
     }
 
-    private fun sanitizeSession(json: JSONObject): JSONObject {
-        val copy = JSONObject(json.toString())
-        return copy
-    }
-
-    @Synchronized fun safeDetails(event: JSONObject): String = sanitize(sanitizeSession(event).toString(2))
-
-    private fun sanitize(text: String): String {
-        return text
-    }
+    fun safeDetails(event: JSONObject): String = DiagnosticReport.session(event).toString(2)
 
     private fun java.io.InputStream.readBytesBounded(limit: Int): ByteArray {
         val out = java.io.ByteArrayOutputStream()
@@ -508,9 +397,9 @@ object Diagnostics {
     }
 
     /** Reads ELF metadata and hashes without ever executing the library. */
-    fun coreInventory(): String = sequenceOf(File(app.filesDir, "cores"), File(app.applicationInfo.nativeLibraryDir))
+    fun coreInventory(forReport: Boolean = false): String = sequenceOf(File(app.filesDir, "cores"), File(app.applicationInfo.nativeLibraryDir))
         .flatMap { it.listFiles()?.asSequence() ?: emptySequence() }.filter { it.extension == "so" }
-        .joinToString("\n") { file -> "${file.name}: ${runCatching { NativeLibraryAudit.inspect(file) }.getOrElse { "unreadable ELF" }}" }
+        .joinToString("\n") { file -> "${if (forReport) DiagnosticReport.coreName(file.name) else file.name}: ${runCatching { NativeLibraryAudit.inspect(file) }.getOrElse { "unreadable ELF" }}" }
 
     @Synchronized fun coreSelected(file: File) {
         current?.let { dir ->
@@ -537,30 +426,22 @@ object Diagnostics {
         File(app.cacheDir, "diagnostic-exports").deleteRecursively()
     }
 
-    @Synchronized fun export(includeRaw: Boolean): File {
-        val reports = sessions().map { sanitizeSession(it) }
-        fun readable(text: String): ByteArray = text.toByteArray()
+    @Synchronized fun export(includeFrames: Boolean): File {
+        val records = sessions()
+        val dirs = directories().associateBy { it.name }
         val cache = File(app.cacheDir, "diagnostic-exports").also { it.mkdirs() }
-        // A previously granted URI must never start serving a newer raw export.
+        // A previously granted URI must never start serving a newer export.
         // Retain at most three unique reports, including the one created here.
         cache.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }
             ?.drop(2)?.forEach { it.delete() }
         val report = File(cache, "arc-diagnostics-${UUID.randomUUID()}.zip")
-        val storageSummary = storageLocationsSummary()
-        java.util.zip.ZipOutputStream(report.outputStream()).use { zip ->
-            fun entry(name: String, data: ByteArray) {
-                zip.putNextEntry(java.util.zip.ZipEntry(name)); zip.write(data); zip.closeEntry()
-            }
-            entry("report.txt", readable("Arc diagnostics — no cause inferred from checkpoints alone\n" +
-                "Exported by Arc ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})\n${deviceInfo()}\n" +
-                "Native traces are unsymbolicated unless matching symbols are supplied.\n\n" +
-                storageSummary + "\n\n" +
-                reports.joinToString("\n\n") { it.toString(2) } + "\n\nInstalled native files:\n" + coreInventory()))
-            entry("logs.txt", readable(detailedLogs()))
-            if (includeRaw) directories().forEach { dir ->
-                listOf("tombstone.pb", "trace.txt").forEach { name ->
-                    File(dir, name).takeIf { it.isFile }?.let { entry("raw/${dir.name}/$name", it.readBytes()) }
-                }
+        val inventory = coreInventory(forReport = true)
+        DiagnosticReport.write(report.outputStream().buffered(), records, BuildConfig.VERSION_NAME,
+            BuildConfig.VERSION_CODE, deviceInfo(), storageLocationsSummary(), inventory, includeFrames) { index ->
+            val dir = dirs[records[index].optString("id")] ?: return@write emptySequence()
+            sequenceOf("kotlin.jsonl.1", "kotlin.jsonl", "native.log.1", "native.log").flatMap { name ->
+                val file = File(dir, name)
+                if (file.isFile) file.readLines().asSequence() else emptySequence()
             }
         }
         return report

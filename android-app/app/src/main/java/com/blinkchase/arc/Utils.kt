@@ -317,8 +317,8 @@ object LibraryDiagnostics {
                     "MISMATCH" -> "✗"
                     else -> "?"
                 }
-                sb.appendLine("  $statusColor ${info.name}")
-                sb.appendLine("     ${info.checkResult.message}")
+                sb.appendLine("  $statusColor ${DiagnosticReport.coreName(info.name)}")
+                sb.appendLine("     ${if (info.checkResult.status == "ERROR") "Unreadable library" else info.checkResult.message}")
             }
         }
         sb.appendLine()
@@ -336,20 +336,15 @@ object LibraryDiagnostics {
                     "MISMATCH" -> "✗"
                     else -> "?"
                 }
-                sb.appendLine("  $statusColor ${info.name}")
-                sb.appendLine("     ${info.checkResult.message}")
+                sb.appendLine("  $statusColor ${DiagnosticReport.coreName(info.name)}")
+                sb.appendLine("     ${if (info.checkResult.status == "ERROR") "Unreadable library" else info.checkResult.message}")
             }
         }
         sb.appendLine()
         
         sb.appendLine("Instructions:")
-        sb.appendLine("1. Download x86_64 cores from:")
-        sb.appendLine("   https://buildbot.libretro.com/nightly/")
-        sb.appendLine("   android/latest/x86_64/")
-        sb.appendLine("2. Extract .so files to Downloads folder")
-        sb.appendLine("3. Restart Arc Emulator")
-        sb.appendLine("4. Scan Cores - cores auto-copied")
-        
+        sb.appendLine("Use Core Downloader to select a core for ${getPrimaryAbi()}.")
+
         return sb.toString()
     }
 }
