@@ -707,13 +707,17 @@ object GameLoader {
         }
     }
 
-    private fun extractZipMember(zipFile: File, targetDir: File, preferredExt: String = ""): File {
+    internal fun extractZipMember(zipFile: File, targetDir: File, preferredExt: String = ""): File {
         targetDir.mkdirs()
         java.util.zip.ZipFile(zipFile).use { zip ->
             val entries = zip.entries().asSequence().filter { !it.isDirectory && !it.name.startsWith("__MACOSX") && !it.name.startsWith(".") }.toList()
             val entry = entries.firstOrNull {
                 val ext = it.name.substringAfterLast('.', "").lowercase()
-                if (preferredExt.isNotEmpty()) ext == preferredExt.lowercase() else RomScanner.isScannableName(it.name)
+                if (preferredExt.isNotEmpty()) {
+                    ext == preferredExt.lowercase() && it.name.substringAfterLast('/').let { name ->
+                        !name.startsWith('.') && '\\' !in name
+                    }
+                } else RomScanner.isScannableName(it.name)
             } ?: throw IOException("No supported ROM found inside ZIP archive")
 
             if (entry.size > 512L * 1024 * 1024) {
@@ -721,7 +725,15 @@ object GameLoader {
             }
 
             val canonicalDestinationDir = targetDir.canonicalFile
-            val destinationFile = File(canonicalDestinationDir, "${UUID.randomUUID()}-${File(entry.name).name}").canonicalFile
+            // DeSmuME derives its .dsv from the ROM basename. Isolate temporary
+            // copies by directory without changing the cartridge name each launch.
+            val id = UUID.randomUUID().toString()
+            val member = File(entry.name).name
+            val destinationFile = (if (preferredExt.equals("nds", true)) {
+                val dir = File(canonicalDestinationDir, id)
+                if (!dir.mkdir()) throw IOException("Unable to prepare DS staging directory")
+                File(dir, member)
+            } else File(canonicalDestinationDir, "$id-$member")).canonicalFile
             require(destinationFile.path.startsWith(canonicalDestinationDir.path + File.separator)) { "Zip Slip vulnerability detected" }
 
             zip.getInputStream(entry).use { input ->
